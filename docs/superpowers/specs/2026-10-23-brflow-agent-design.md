@@ -182,10 +182,10 @@ AI-Rag Flow/
 
 | 实体 | 关键字段 | 关键规则 |
 |---|---|---|
-| **KnowledgeObject** | `obj_` id、type ∈ {process, step, section}、current_version（仅展示）、**access_labels[]**（资源可见性标签，§11.1） | 稳定标识跨版本不变；**current_version 不作为审核、导出、查询的版本选择规则**。P0 图片不是独立对象类型：图片=资产+理解记录，被步骤/段落引用（发布粒度留 P2） |
+| **KnowledgeObject** | `obj_` id、type ∈ {process, step, section}、current_version（仅展示）、**access_labels[]**（资源可见性标签，§11.1；缺失或空 = 不可见） | 稳定标识跨版本不变；**current_version 不作为审核、导出、查询的版本选择规则**。P0 图片不是独立对象类型：图片=资产+理解记录，被步骤/段落引用（发布粒度留 P2） |
 | **ObjectVersion** | object_id、version、title、body、image_refs[]、applicability(JSON)、source_refs(JSON)、content_hash、review_state、revision_of、created_in_task | UNIQUE(object_id, version)；review_state ∈ draft/pending_review/approved/rejected/needs_context；不可变——修改一律生成新版本 |
 | **FlowStep** | flow_object_id、**flow_version**、step_object_id、**step_version**、position、conditions(JSON) | **关系绑定具体版本**；UNIQUE(flow_object_id, flow_version, position)——同一流程版本内每个 position 恰一个步骤，**同一步骤可在不同位置重复出现**；引用的步骤版本必须存在。步骤出新版**不**自动替换流程内引用，采用新版需生成流程修订（新流程版本）并重审 |
-| **Asset** | `ast_` id、kind=image、相对路径、sha256、byte_size、origin(simulated/real)、source_ref、**access_labels[]** | 只存相对 assets_dir 路径；导出时校验存在性与哈希；可见性按自身标签判定（§11.1） |
+| **Asset** | `ast_` id、kind=image、相对路径、sha256、byte_size、origin(simulated/real)、source_ref、**access_labels[]**（缺失或空 = 不可见） | 只存相对 assets_dir 路径；导出时校验存在性与哈希；可见性按自身标签判定（§11.1，默认拒绝） |
 | **VisionUnderstanding** | `und_` 稳定记录 ID、asset_id、task_id、来源位置与上下文标识、描述、OCR 文本、冲突标记、adapter 名+版本 | **同一图片在不同上下文允许不同理解**；对象引用具体理解记录 ID，不自动取该图片最新描述 |
 | **BuildTask** | `task_` id、status、run_token、checkpoint(JSON)、input_fingerprint、config_snapshot、绑定：输入文档 ID+哈希、对象版本范围、关系快照引用、created_by | 状态机见 §7；任务保存输入与版本范围，**导出不临时读取各对象最新版本拼包** |
 | **ReviewRecord** | `rev_` id、object_id、version、content_hash、decision(approved/rejected/needs_context)、reviewer、decided_at、note | **批准绑定 (object_id, version, content_hash) 三元组**；同版本重复批准幂等返回既有记录；历史批准保留不删除，但不授权新内容 |
@@ -220,7 +220,8 @@ AI-Rag Flow/
 | pending_review | failed | 异常 | 记失败事件 |
 | approved | exported | `export package` 成功 | 前置：范围内全部有效批准+阻断 Finding 已消解+资产完整（§9）；导出失败**不改变**任务状态，仅记失败事件与尝试记录 |
 | exported | exported | 重复导出（幂等复用） | 校验权限与版本范围后复用既有 ready 快照并复核文件哈希，不新建快照；状态保持 exported |
-| exported | exported | 显式新批次 | 版本范围或输入变化 → 生成新快照（prev_snapshot_id 关联历史）；状态保持 exported |
+| exported | exported | 显式新批次（**同一有效批准范围**） | 版本范围与内容不变 → 生成新快照（prev_snapshot_id 关联历史）；状态保持 exported |
+| exported | pending_review | 新批次涉及**内容或对象/关系版本范围变化** | 视为修订：先回待审核，重新取得有效批准后方可导出新批次（审核边界不因"新批次"绕过） |
 
 预留枚举（P0 不实现、不进入转换表）：`publishing`、`published`。
 
@@ -264,7 +265,7 @@ AI-Rag Flow/
 | 任务状态 | **不**将任务标为已导出 | 成功 → exported（幂等规则见下） |
 | 离线要求 | 单文件、无外部 CDN、资料内容 HTML 转义、模拟素材明确标注 | 同左；清单引用的资产/对象/关系一致 |
 
-**重复导出幂等**：同任务+同版本范围+同内容重试 → 复用并校验已有成功快照（文件哈希复核），不新建重复快照；输入变化或显式发起新批次 → 新快照；尝试记录独立留存。`prev_snapshot_id` 只表示历史关联，不承担幂等。
+**重复导出与新批次**：同任务+同版本范围+同内容重试 → 复用并校验已有成功快照（文件哈希复核），不新建重复快照；**同一有效批准范围内**显式新批次 → 新快照（prev_snapshot_id 关联）；知识内容或对象/关系版本范围变化 → 视为修订，**先回 pending_review 重审**，取得有效批准后方可导出；尝试记录独立留存。`prev_snapshot_id` 只表示历史关联，不承担幂等；审核边界不因"新批次"绕过。
 
 **导出快照**：执行时固化对象版本、关系快照、模型/提示词/适配器版本、操作者、时间、权限配置哈希；后续配置变化不改写历史快照；事件可关联 snapshot_id。
 
@@ -295,9 +296,10 @@ AI-Rag Flow/
 
 - `identities.json`：user_id → roles ∈ {admin, reviewer, viewer}，文件带版本/哈希（入导出快照）；未知身份（未配置的 user_id）默认拒绝；
 - 角色权限（确定性代码，非模型判断）：admin=导入/任务/导出/审计；reviewer=审核动作+查询；viewer=只读查询；所有受控读写命令（含 task run/resume、查看报告、review resolve）统一传入 **ActorContext**；
-- **资源级可见性（最小 ACL，支撑案例 G 的实际判定）**：
+- **资源级可见性（最小 ACL，默认拒绝，支撑案例 G 的实际判定）**：
   - KnowledgeObject 与 Asset 携带 `access_labels`（标签列表）；identities 中每个身份携带 `allowed_labels`；
-  - 判定规则：身份 allowed_labels 与资源 access_labels **交集非空即可见**；未标注资源默认标签 `general`（对全部已配置身份可见）；未配置身份无任何标签 → 一切不可见；
+  - 判定规则（**默认拒绝**）：身份 allowed_labels 与资源 access_labels **交集非空才可见**；资源**未标注或标注为空 → 不可见**；身份授权标签**缺失或为空 → 不可见**；未配置身份无任何标签 → 一切不可见。公开样例资源**显式标注 `general`**，不依赖隐式默认；
+  - **放行条件 = 角色允许该动作 且 资源可见性判定通过**（两者同时满足，缺一即拒）；
   - 继承规则：流程**结构**可见性 = 流程对象自身标签；流程展开中的步骤按各步骤对象标签**独立过滤**（不可见 → 占位，见 §10.3，不泄漏 ID/标题/来源/图片路径）；资产按自身标签，图片引用读取前检查；澄清候选项同样按标签过滤（§10.2）；
   - 权限判定为确定性代码，测试用真实标签数据驱动，不做旁路模拟。
 - **边界声明**：identities+`--as-user` 仅用于 P0 模拟权限测试，**不是真实身份认证，不能单独证明真人已确认**。P0 的人工确认操作步骤：人工在终端亲自执行 approve/resolve 命令，或人工明确指示执行并核对输出；程序负责校验角色权限、确认记录及其绑定的版本/哈希。未接入可信确认机制前，不宣称程序能验证真人身份。保留规则：**Agent 不得自选 reviewer 身份完成自我批准**（Skill 文案+程序约束）。不为 P0 新增认证系统。
@@ -326,7 +328,7 @@ AI-Rag Flow/
 ### 14.1 正常路径与异常路径分离
 
 - `examples/demo/`（正常路径）：能完整走完 导入→任务→草稿→检查→全部批准→**导出成功** 的最小闭环（流程"受试者数据查询（虚构）"引用 S1,S2；流程"数据导出（虚构）"引用 S2,S3 共享步骤）；
-- `examples/demo_conflicts/`（异常变体，独立文件/fixture）：A 冲突（OCR="新增受试者"、上下文=揭盲说明）、E 无上下文图片、D 高相似不同条件版本（环境A/环境B）、I 缺资产变体——避免一个阻断问题遮蔽其他测试；变体数据含**资源级标签**：一个步骤对象与关联资产标注 `blinded_sim`（虚构盲态标签），carol 的 allowed_labels 不含它、alice/bob 含它——案例 G 用真实 ACL 判定（§11.1），不做旁路模拟；
+- `examples/demo_conflicts/`（异常变体，独立文件/fixture）：A 冲突（OCR="新增受试者"、上下文=揭盲说明）、E 无上下文图片、D 高相似不同条件版本（环境A/环境B）、I 缺资产变体——避免一个阻断问题遮蔽其他测试；变体数据含**资源级标签**：一个步骤对象与关联资产标注 `blinded_sim`（虚构盲态标签），carol 的 allowed_labels 仅含 `general`、alice/bob 含 `general`+`blinded_sim`——案例 G 用真实 ACL 判定（§11.1），不做旁路模拟；正常路径样例（`examples/demo/`）的对象与资产**显式标注 `general`**（默认拒绝规则下不依赖隐式默认），身份授权标签全部显式配置；
 - `assets/*.svg`：占位图，内容水印 SIMULATED。**验证范围声明**：SVG 占位只验证资产引用、哈希、打包与离线展示，不代表真实图片解析、OCR 或视觉理解通过；P1 按真实解析器与视觉端点支持的格式验证；
 - `identities`：alice(admin)、bob(reviewer)、carol(viewer)；mallory 用**未配置的 user_id** 测未知身份，不作为有效角色写入映射。仓库内 `config/identities.json` 仅为种子样例：`init --identities` 加载到 `<data_root>/config/identities.json`，运行时按 `BRFLOW_IDENTITIES_FILE`（默认该路径）读取。
 
