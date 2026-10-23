@@ -109,6 +109,7 @@ AI-Rag Flow/
 | `brflow review list [--task ID]` / `show <finding_id>` | 待确认项+证据明细 |
 | `brflow review approve <obj> --version N --as-user REVIEWER [--note]` / `reject ... --reason ...` / `resolve <finding_id> --decision ...` | 审核动作；approve 幂等；resolve ≠ 批准 |
 | `brflow draft edit <obj> --base-version N (--set-body-file F \| --set-image-refs ... \| --set-applicability ... \| --set-sources ...) --as-user U --reason "..."` | 全维度修订，统一生成新草稿版本 |
+| `brflow flow revise <flow_obj> --base-version N --relations-file F --as-user U --reason "..."` | **流程关系修订**：关系文件声明步骤引用/步骤版本/顺序/流程专属条件；生成新流程版本并重写该版本的 FlowStep 集，任务回待审核；missing_step 类 Finding 据此标记 resolved_by_revision |
 | `brflow export report <task_id> --as-user U` | 审核报告 HTML/MD/JSON（不推进任务状态） |
 | `brflow export package <task_id> --as-user U` | 知识对象包+快照（幂等规则 §9.2） |
 | `brflow query flow <flow_id> [--version N] [--mode preview\|formal] --as-user U` | 全流程有序展开+缺项检查（§10） |
@@ -132,7 +133,7 @@ AI-Rag Flow/
 
 - `brflow init`：仅初始化**新**库（执行 Alembic 迁移至 head）+ 创建目录 + 可选种子身份。库文件已存在且校验通过 → 提示已初始化；损坏 → 明确失败，仅显式 `--isolate-corrupted` 才移入隔离文件名后重建（§15 案例 J）。
 - 已有库的结构升级（新迁移脚本出现）需**显式触发**（`brflow db upgrade`）；普通查询、审核等命令不做自动升级，发现版本落后即明确报错。
-- Alembic 迁移脚本放 `src/brflow/migrations/`，由程序化 Config 指向包内路径，**随安装包分发**，不依赖源码仓库根目录的 ini 文件（§15 冒烟验证）。
+- Alembic 迁移脚本放 `src/brflow/storage/migrations/`（与存储实现同层，与 §4.2 目录树一致），由程序化 Config 指向包内路径，**随安装包分发**，不依赖源码仓库根目录的 ini 文件（§15.3 冒烟验证 wheel 内含该目录）。
 - **跨库迁移（SQLite→MySQL）是独立工作**，不在 P0 实现完整搬迁器。P0 提供并自测：`brflow migrate-db --check` = 逻辑全量导出（对象/关系/审核/事件 JSON）+ 计数与哈希一致性校验。SQLite 自测只证明本地导出/校验逻辑，**不得表述为"MySQL 已兼容"**。
 
 ### 5.3 事务边界
@@ -181,10 +182,10 @@ AI-Rag Flow/
 
 | 实体 | 关键字段 | 关键规则 |
 |---|---|---|
-| **KnowledgeObject** | `obj_` id、type ∈ {process, step, section}、current_version（仅展示） | 稳定标识跨版本不变；**current_version 不作为审核、导出、查询的版本选择规则**。P0 图片不是独立对象类型：图片=资产+理解记录，被步骤/段落引用（发布粒度留 P2） |
+| **KnowledgeObject** | `obj_` id、type ∈ {process, step, section}、current_version（仅展示）、**access_labels[]**（资源可见性标签，§11.1） | 稳定标识跨版本不变；**current_version 不作为审核、导出、查询的版本选择规则**。P0 图片不是独立对象类型：图片=资产+理解记录，被步骤/段落引用（发布粒度留 P2） |
 | **ObjectVersion** | object_id、version、title、body、image_refs[]、applicability(JSON)、source_refs(JSON)、content_hash、review_state、revision_of、created_in_task | UNIQUE(object_id, version)；review_state ∈ draft/pending_review/approved/rejected/needs_context；不可变——修改一律生成新版本 |
-| **FlowStep** | flow_object_id、**flow_version**、step_object_id、**step_version**、position、conditions(JSON) | **关系绑定具体版本**；UNIQUE(flow_object_id, flow_version, step_object_id, position)；同一流程版本内 position 唯一；引用的步骤版本必须存在。步骤出新版**不**自动替换流程内引用，采用新版需生成流程修订（新流程版本）并重审 |
-| **Asset** | `ast_` id、kind=image、相对路径、sha256、byte_size、origin(simulated/real)、source_ref | 只存相对 assets_dir 路径；导出时校验存在性与哈希 |
+| **FlowStep** | flow_object_id、**flow_version**、step_object_id、**step_version**、position、conditions(JSON) | **关系绑定具体版本**；UNIQUE(flow_object_id, flow_version, position)——同一流程版本内每个 position 恰一个步骤，**同一步骤可在不同位置重复出现**；引用的步骤版本必须存在。步骤出新版**不**自动替换流程内引用，采用新版需生成流程修订（新流程版本）并重审 |
+| **Asset** | `ast_` id、kind=image、相对路径、sha256、byte_size、origin(simulated/real)、source_ref、**access_labels[]** | 只存相对 assets_dir 路径；导出时校验存在性与哈希；可见性按自身标签判定（§11.1） |
 | **VisionUnderstanding** | `und_` 稳定记录 ID、asset_id、task_id、来源位置与上下文标识、描述、OCR 文本、冲突标记、adapter 名+版本 | **同一图片在不同上下文允许不同理解**；对象引用具体理解记录 ID，不自动取该图片最新描述 |
 | **BuildTask** | `task_` id、status、run_token、checkpoint(JSON)、input_fingerprint、config_snapshot、绑定：输入文档 ID+哈希、对象版本范围、关系快照引用、created_by | 状态机见 §7；任务保存输入与版本范围，**导出不临时读取各对象最新版本拼包** |
 | **ReviewRecord** | `rev_` id、object_id、version、content_hash、decision(approved/rejected/needs_context)、reviewer、decided_at、note | **批准绑定 (object_id, version, content_hash) 三元组**；同版本重复批准幂等返回既有记录；历史批准保留不删除，但不授权新内容 |
@@ -212,11 +213,14 @@ AI-Rag Flow/
 | processing | pending_review | 草稿+检查完成 | 逐对象落库=检查点；阻断 Finding 挂起 |
 | processing | failed | 异常/中断 | 检查点保留已完成项 |
 | failed | processing | `task resume` | 输入指纹一致；重新获取 run_token（旧执行者失效） |
+| processing | processing | `task resume` 接管遗留任务 | **CLI 硬终止后库中遗留 processing**：条件更新（校验旧 run_token 或 generation 递增）换发执行权；旧执行者后续提交 rowcount=0 被拒；输入指纹校验同上 |
 | pending_review | approved | 程序重算 | 范围内全部对象有有效批准 **且** 阻断 Finding 全部消解 |
 | approved | pending_review | 批准后修订 | 新版本使下游失效；任务回待审，**不重建** |
 | exported | pending_review | 导出后修订 | 同上；已导出快照不受影响 |
 | pending_review | failed | 异常 | 记失败事件 |
 | approved | exported | `export package` 成功 | 前置：范围内全部有效批准+阻断 Finding 已消解+资产完整（§9）；导出失败**不改变**任务状态，仅记失败事件与尝试记录 |
+| exported | exported | 重复导出（幂等复用） | 校验权限与版本范围后复用既有 ready 快照并复核文件哈希，不新建快照；状态保持 exported |
+| exported | exported | 显式新批次 | 版本范围或输入变化 → 生成新快照（prev_snapshot_id 关联历史）；状态保持 exported |
 
 预留枚举（P0 不实现、不进入转换表）：`publishing`、`published`。
 
@@ -291,6 +295,11 @@ AI-Rag Flow/
 
 - `identities.json`：user_id → roles ∈ {admin, reviewer, viewer}，文件带版本/哈希（入导出快照）；未知身份（未配置的 user_id）默认拒绝；
 - 角色权限（确定性代码，非模型判断）：admin=导入/任务/导出/审计；reviewer=审核动作+查询；viewer=只读查询；所有受控读写命令（含 task run/resume、查看报告、review resolve）统一传入 **ActorContext**；
+- **资源级可见性（最小 ACL，支撑案例 G 的实际判定）**：
+  - KnowledgeObject 与 Asset 携带 `access_labels`（标签列表）；identities 中每个身份携带 `allowed_labels`；
+  - 判定规则：身份 allowed_labels 与资源 access_labels **交集非空即可见**；未标注资源默认标签 `general`（对全部已配置身份可见）；未配置身份无任何标签 → 一切不可见；
+  - 继承规则：流程**结构**可见性 = 流程对象自身标签；流程展开中的步骤按各步骤对象标签**独立过滤**（不可见 → 占位，见 §10.3，不泄漏 ID/标题/来源/图片路径）；资产按自身标签，图片引用读取前检查；澄清候选项同样按标签过滤（§10.2）；
+  - 权限判定为确定性代码，测试用真实标签数据驱动，不做旁路模拟。
 - **边界声明**：identities+`--as-user` 仅用于 P0 模拟权限测试，**不是真实身份认证，不能单独证明真人已确认**。P0 的人工确认操作步骤：人工在终端亲自执行 approve/resolve 命令，或人工明确指示执行并核对输出；程序负责校验角色权限、确认记录及其绑定的版本/哈希。未接入可信确认机制前，不宣称程序能验证真人身份。保留规则：**Agent 不得自选 reviewer 身份完成自我批准**（Skill 文案+程序约束）。不为 P0 新增认证系统。
 
 ### 11.2 确认与导出的关系（收紧后的表述）
@@ -317,7 +326,7 @@ AI-Rag Flow/
 ### 14.1 正常路径与异常路径分离
 
 - `examples/demo/`（正常路径）：能完整走完 导入→任务→草稿→检查→全部批准→**导出成功** 的最小闭环（流程"受试者数据查询（虚构）"引用 S1,S2；流程"数据导出（虚构）"引用 S2,S3 共享步骤）；
-- `examples/demo_conflicts/`（异常变体，独立文件/fixture）：A 冲突（OCR="新增受试者"、上下文=揭盲说明）、E 无上下文图片、D 高相似不同条件版本（环境A/环境B）、I 缺资产变体——避免一个阻断问题遮蔽其他测试；
+- `examples/demo_conflicts/`（异常变体，独立文件/fixture）：A 冲突（OCR="新增受试者"、上下文=揭盲说明）、E 无上下文图片、D 高相似不同条件版本（环境A/环境B）、I 缺资产变体——避免一个阻断问题遮蔽其他测试；变体数据含**资源级标签**：一个步骤对象与关联资产标注 `blinded_sim`（虚构盲态标签），carol 的 allowed_labels 不含它、alice/bob 含它——案例 G 用真实 ACL 判定（§11.1），不做旁路模拟；
 - `assets/*.svg`：占位图，内容水印 SIMULATED。**验证范围声明**：SVG 占位只验证资产引用、哈希、打包与离线展示，不代表真实图片解析、OCR 或视觉理解通过；P1 按真实解析器与视觉端点支持的格式验证；
 - `identities`：alice(admin)、bob(reviewer)、carol(viewer)；mallory 用**未配置的 user_id** 测未知身份，不作为有效角色写入映射。仓库内 `config/identities.json` 仅为种子样例：`init --identities` 加载到 `<data_root>/config/identities.json`，运行时按 `BRFLOW_IDENTITIES_FILE`（默认该路径）读取。
 
@@ -341,7 +350,7 @@ AI-Rag Flow/
 | H 批准后修订需重审+旧流程版本稳定 | S2 批准出 v1 → edit 出 v2：`query flow --version 1` 仍返回锁定 v1；v2 无批准不可入包；事件链记录修订+失效联动 |
 | I 导出一致性 | manifest 哈希校验；人为删资产→明确报错指明缺项 |
 | J 快照不可变+损坏隔离 | 导出后改配置/关系，旧快照 manifest 与哈希不变；`audit verify` 链完整；损坏库→任何命令明确失败；`init --isolate-corrupted` 才隔离重建，不静默重建 |
-| K 契约 | 进程内 handler+受信 ActorContext+**真实查询核心**；断言对象/关系/审核/任务/发布状态零变化+Publisher 未被调用；**身份缺失/不匹配、越权、版本歧义、重复请求、P0 formal 恒空集及原因**（P0 契约响应即 formal 空集+原因说明，重试一致性断言覆盖该内容与结构）；重试比较业务内容/对象版本/展开范围（run_id、耗时等元数据允许变化）；usage 不继承在适配器调用测试单独验证 |
+| K 契约 | 进程内 handler+受信 ActorContext+**真实查询核心（formal 规则）**；断言对象/关系/审核/任务/发布状态零变化+Publisher 未被调用；**身份缺失/不匹配、越权、重复请求、P0 formal 恒空集及原因**（P0 契约响应即 formal 空集+原因说明，重试一致性断言覆盖该响应的内容与结构，run_id、耗时等元数据允许变化）；usage 不继承在适配器调用测试单独验证。**版本歧义、非空对象版本与展开范围断言放在 preview 查询核心测试（案例 B/C/D 覆盖）**——P0 formal 无任何已发布版本，不存在多合格版本场景，不留下不可达的测试要求 |
 
 ### 15.2 基础设施测试
 
@@ -353,7 +362,7 @@ AI-Rag Flow/
 ### 15.3 离线守卫与冒烟
 
 - 父进程 socket 屏蔽**不作用于子进程**：子进程测试经 `tests/child_guard.py` wrapper 先装同等屏蔽再调 CLI 入口；未覆盖范围（真实网络断开依赖运行环境）在测试文档明确记录，不宣称全环境覆盖；
-- **安装后冒烟**：构建 wheel → 临时 venv 安装（非 editable）→ 验证迁移资源随包 → 从仓库外临时 cwd 以 `BRFLOW_DATA_ROOT=<tmp>` 执行 init→import→run→approve→export→query 全链，不依赖源码仓库工作目录。
+- **安装后冒烟**：构建 wheel → 临时 venv 安装（非 editable）→ 验证 `src/brflow/storage/migrations/` 迁移资源随包 → 从仓库外临时 cwd 以 `BRFLOW_DATA_ROOT=<tmp>` 执行 init→import→run→approve→export→query 全链，不依赖源码仓库工作目录。
 
 ### 15.4 测试纪律
 
