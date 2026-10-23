@@ -1,0 +1,15 @@
+# 运行时数据（brflow 状态库、资产、导出物、日志）
+data/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+.venv/
+
+# IDE / 临时文件
+.idea/
+~$*
