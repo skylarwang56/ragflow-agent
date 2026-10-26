@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "users": [
+    {"user_id": "alice", "roles": ["admin"], "allowed_labels": ["general", "blinded_sim"]},
+    {"user_id": "bob", "roles": ["reviewer"], "allowed_labels": ["general", "blinded_sim"]},
+    {"user_id": "carol", "roles": ["viewer"], "allowed_labels": ["general"]}
+  ]
+}

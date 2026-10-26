@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" role="img">
+  <rect width="400" height="200" fill="#f0f0f0" stroke="#999"/>
+  <text x="20" y="40" font-size="14" fill="#b00">SIMULATED（虚构演示素材）</text>
+  <text x="20" y="110" font-size="22" fill="#333">执行揭盲（虚构）</text>
+</svg>

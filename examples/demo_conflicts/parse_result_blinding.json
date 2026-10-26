@@ -1,0 +1,43 @@
+{
+  "simulated": true,
+  "document": {"filename": "揭盲操作说明（虚构）.docx", "format": "docx", "label": "blinded_sim"},
+  "sections": [
+    {"id": "sec_blinding", "text": "揭盲操作前提与界面说明（虚构演示文本：全部内容均为虚构，不含任何真实业务数据）", "context": "揭盲操作说明（虚构）"},
+    {"id": "sec_backup", "text": "系统备份操作说明（虚构演示文本）", "context": "系统备份流程（虚构）"}
+  ],
+  "images": [
+    {"asset_ref": "btn_add_subject.svg", "ocr_text": "新增受试者", "section_id": "sec_blinding",
+     "vision_description": "新增受试者按钮截图（虚构演示：与上下文冲突）",
+     "conflict_with_context": true, "access_labels": ["general"]},
+    {"asset_ref": "unknown_context.svg", "ocr_text": "（无上下文截图）", "section_id": null,
+     "access_labels": ["general"]},
+    {"asset_ref": "backup_a.svg", "ocr_text": "系统备份 A", "section_id": "sec_backup",
+     "vision_description": "系统备份 A 环境界面截图（虚构演示）", "access_labels": ["general"]},
+    {"asset_ref": "backup_b.svg", "ocr_text": "系统备份 B", "section_id": "sec_backup",
+     "vision_description": "系统备份 B 环境界面截图（虚构演示）", "access_labels": ["general"]},
+    {"asset_ref": "s5_unblind.svg", "ocr_text": "执行揭盲（虚构）", "section_id": "sec_blinding",
+     "vision_description": "揭盲操作界面截图（虚构演示）", "access_labels": ["blinded_sim"]}
+  ],
+  "proposed_objects": [
+    {"otype": "step", "key": "S5", "title": "执行揭盲操作（虚构）",
+     "body": "在揭盲页面执行揭盲操作并记录操作依据（虚构演示步骤，仅用于演示，不构成任何真实操作规程）。",
+     "image_refs": ["s5_unblind.svg"], "applicability": {}, "access_labels": ["blinded_sim"],
+     "source": {"locator": {"section": "sec_blinding"}}},
+    {"otype": "step", "key": "S6a", "title": "系统备份（虚构）",
+     "body": "执行系统备份并验证备份完成（虚构演示步骤）。",
+     "image_refs": ["backup_a.svg"], "applicability": {"env": "A"}, "access_labels": ["general"],
+     "source": {"locator": {"section": "sec_backup"}}},
+    {"otype": "step", "key": "S6b", "title": "系统备份（虚构）",
+     "body": "执行系统备份并验证备份完成（虚构演示步骤）。",
+     "image_refs": ["backup_b.svg"], "applicability": {"env": "B"}, "access_labels": ["general"],
+     "source": {"locator": {"section": "sec_backup"}}},
+    {"otype": "step", "key": "S7", "title": "新增受试者（虚构）",
+     "body": "在受试者管理页面新增受试者记录（虚构演示步骤）。",
+     "image_refs": ["btn_add_subject.svg"], "applicability": {}, "access_labels": ["general"],
+     "source": {"locator": {"section": "sec_blinding"}}},
+    {"otype": "step", "key": "S8", "title": "界面操作确认（虚构）",
+     "body": "确认当前界面状态后再继续后续操作（虚构演示步骤）。",
+     "image_refs": ["unknown_context.svg"], "applicability": {}, "access_labels": ["general"],
+     "source": {"locator": {}}}
+  ]
+}
