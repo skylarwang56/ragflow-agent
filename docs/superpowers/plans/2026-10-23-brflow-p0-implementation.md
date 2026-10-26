@@ -51,7 +51,7 @@
 - Produces: `Settings`（pydantic-settings：`data_root/db_url/assets_dir/exports_dir/log_dir/identities_file`，全部 Path）、`load_settings() -> Settings`、`canonical_json(obj) -> bytes`（`models/hashing.py` 前身，先放 `src/brflow/errors.py` 同级 `src/brflow/hashing.py`）、`sha256_hex(b: bytes) -> str`；错误类型基类 `BrflowError` 及子类 `ConfigError/StorageCorruptError/UnknownIdentityError/PermissionDeniedError/StateTransitionError/VersionNotApprovedError/AmbiguousVersionError/BlockedByFindingsError/ExportInconsistentError/ArtifactError/ContractError/ReferenceValidationError`。
 - Produces: `tests/conftest.py` fixture `settings(tmp_path)` —— 设 `BRFLOW_DATA_ROOT` 指向 tmp 子目录并安装 socket 屏蔽。
 
-- [ ] **Step 1: 写 pyproject.toml**
+- [x] **Step 1: 写 pyproject.toml**
 
 ```toml
 [build-system]
@@ -83,7 +83,7 @@ where = ["src"]
 "brflow.storage" = ["migrations/*.py", "migrations/versions/*.py", "migrations/*.mako"]
 ```
 
-- [ ] **Step 2: 写失败测试（配置解析 + 离线守卫）**
+- [x] **Step 2: 写失败测试（配置解析 + 离线守卫）**
 
 `tests/unit/test_config.py`：
 
@@ -190,12 +190,12 @@ def settings(tmp_path, monkeypatch):
     return load_settings()
 ```
 
-- [ ] **Step 3: 运行测试确认失败**
+- [x] **Step 3: 运行测试确认失败**
 
 Run: `python -m pytest tests/unit/test_config.py tests/unit/test_offline_guard.py -v`
 Expected: FAIL（`brflow` 模块不存在 / ModuleNotFoundError）
 
-- [ ] **Step 4: 最小实现**
+- [x] **Step 4: 最小实现**
 
 `src/brflow/__init__.py`：
 
@@ -286,12 +286,12 @@ def canonical_hash(obj) -> str:
     return sha256_hex(canonical_json(obj))
 ```
 
-- [ ] **Step 5: 运行测试确认通过**
+- [x] **Step 5: 运行测试确认通过**
 
 Run: `python -m pytest tests/unit/test_config.py tests/unit/test_offline_guard.py -v`
 Expected: PASS（4 passed）
 
-- [ ] **Step 6: 安装为可编辑包并验证 CLI 入口占位**
+- [x] **Step 6: 安装为可编辑包并验证 CLI 入口占位**
 
 `src/brflow/cli.py` 暂时只放入口（后续任务替换）：
 
@@ -303,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
 Run: `python -m pip install -e . && brflow --help`
 Expected: 安装成功；`brflow --help` 报"尚未实现"（SystemExit 文本）。
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add pyproject.toml src/brflow tests/
@@ -336,7 +336,7 @@ git commit -m "feat(brflow): 项目脚手架——配置、错误类型、规范
   - 哈希构造器：`object_content_payload(v: ObjectVersion, asset_hashes: dict[str,str], relation_snapshot: list[dict]|None) -> dict`（`models/hashing.py`），**排除** review_state/时间戳/创建者。
 - 说明：`usage` 形如 `{"prompt_tokens": int|None, "completion_tokens": int|None, "total_tokens": int|None, "status": "known"|"unknown"}`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/test_models.py`：
 
@@ -408,12 +408,12 @@ def test_actor_context():
     assert a.roles[0] == Role.ADMIN
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `python -m pytest tests/unit/test_models.py -v`
 Expected: FAIL（模块不存在）
 
-- [ ] **Step 3: 实现 models/**
+- [x] **Step 3: 实现 models/**
 
 `src/brflow/models/enums.py`：
 
@@ -704,12 +704,12 @@ def object_content_payload(v, asset_hashes: dict[str, str], relation_snapshot: l
 
 `src/brflow/models/__init__.py` 为空。
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `python -m pytest tests/unit/test_models.py -v`
 Expected: PASS（6 passed）
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/models src/brflow/hashing.py tests/unit/test_models.py
@@ -728,7 +728,7 @@ git commit -m "feat(brflow): 领域模型与内容哈希白名单"
 - Consumes: `Settings.check_db_url_supported()`（Task 0）
 - Produces: `make_engine(db_url: str) -> Engine`（非 sqlite → `ConfigError`；连接时执行 `SELECT 1` 显式检查；sqlite 每连接 `PRAGMA foreign_keys=ON`）、`check_sqlite_integrity(engine) -> None`（`PRAGMA quick_check`，非 ok → `StorageCorruptError`）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/test_db.py`：
 
@@ -771,12 +771,12 @@ def test_quick_check_detects_corruption(settings, tmp_path):
         check_sqlite_integrity(engine)
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `python -m pytest tests/unit/test_db.py -v`
 Expected: FAIL（模块不存在）
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `src/brflow/storage/db.py`：
 
@@ -818,12 +818,12 @@ def check_sqlite_integrity(engine: Engine) -> None:
 
 `src/brflow/storage/__init__.py` 为空。
 
-- [ ] **Step 4: 运行确认通过**
+- [x] **Step 4: 运行确认通过**
 
 Run: `python -m pytest tests/unit/test_db.py -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/storage tests/unit/test_db.py
@@ -842,7 +842,7 @@ git commit -m "feat(brflow): 存储引擎工厂——方言守卫、显式连接
 - Consumes: `make_engine`（Task 2）
 - Produces: `metadata`（SQLAlchemy MetaData，表见下）；`upgrade_to_head(engine)`；`current_revision(engine) -> str | None`。表：`knowledge_objects, object_versions, flow_steps, assets, vision_understandings, build_tasks, review_records, findings, audit_events, export_snapshots, export_attempts, imported_documents, adapter_calls`。关键约束：`object_versions` UNIQUE(object_id, version)；`flow_steps` UNIQUE(flow_object_id, flow_version, position)；`review_records` UNIQUE(object_id, version, content_hash, decision)；`audit_events` 触发器 `audit_events_no_update`/`audit_events_no_delete`（BEFORE UPDATE/DELETE → `SELECT RAISE(ABORT,'audit_events 为追加-only')`）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/test_schema.py`：
 
@@ -906,12 +906,12 @@ def test_review_record_unique_binding(engine):
         conn.execute(sa.text(ins), ("rev_3", "obj_s1", 1, "h", "rejected", "bob", "t3", ""))  # 不同 decision 允许
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `python -m pytest tests/unit/test_schema.py -v`
 Expected: FAIL（模块不存在）
 
-- [ ] **Step 3: 实现 tables.py**
+- [x] **Step 3: 实现 tables.py**
 
 `src/brflow/storage/tables.py`（核心片段，全部列照此风格补齐；日期一律 UTC ISO-8601 字符串）：
 
@@ -1113,7 +1113,7 @@ adapter_calls = Table(
 
 （实现时其余各表照此风格补齐，全部列定义以本步骤为准。）
 
-- [ ] **Step 4: 实现 migrations 与 schema 迁移执行器**
+- [x] **Step 4: 实现 migrations 与 schema 迁移执行器**
 
 `src/brflow/storage/migrations/env.py`：
 
@@ -1230,12 +1230,12 @@ def current_revision(engine: Engine) -> str | None:
     return rows[0][0] if rows else None
 ```
 
-- [ ] **Step 5: 运行测试确认通过**
+- [x] **Step 5: 运行测试确认通过**
 
 Run: `python -m pytest tests/unit/test_schema.py -v`
 Expected: PASS（4 passed）
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/brflow/storage tests/unit/test_schema.py
@@ -1276,7 +1276,7 @@ git commit -m "feat(brflow): 全量表定义 + Alembic 0001（事件表追加-on
 
 （Protocol 文件 `repositories/base.py` 用 `typing.Protocol` 声明上述签名；`Store` 是其唯一实现。业务层只 import Protocol 类型注解，运行时注入 `Store`。）
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/test_repo.py`：
 
@@ -1371,12 +1371,12 @@ def test_asset_and_document_roundtrip(store):
     assert store.get_document("doc_1").filename == "f.docx"
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `python -m pytest tests/unit/test_repo.py -v`
 Expected: FAIL（`Store` 不存在）
 
-- [ ] **Step 3: 实现 ids.py 与 repo.py**
+- [x] **Step 3: 实现 ids.py 与 repo.py**
 
 `src/brflow/storage/ids.py`：
 
@@ -1663,12 +1663,12 @@ def utc_now_iso() -> str:
 
 `src/brflow/repositories/base.py`：以 `typing.Protocol` 复制 `Store` 的公开方法签名（docstring 注明"实现见 brflow.storage.repo.Store；业务层仅依赖本 Protocol"）。
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `python -m pytest tests/unit/test_repo.py -v`
 Expected: PASS（5 passed）
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/storage/repo.py src/brflow/storage/ids.py src/brflow/repositories src/brflow/util.py tests/unit/test_repo.py
@@ -1689,7 +1689,7 @@ git commit -m "feat(brflow): 仓储层——对象/关系/资产/文档/任务 C
 - Produces: `append_event(conn, *, actor, action, entity_type, entity_id, entity_version=None, content_hash=None, task_id=None, details=None) -> str`（在**调用方事务的 conn** 上执行：读 last hash → 计算 → 插入；返回 event_id）、`AuditVerifier.verify(engine) -> list[str]`（返回问题列表，空=链完整；校验 prev_hash 链接与逐条 hash 重算）。事件 `hash = canonical_hash({event 除 seq/prev_hash/hash 外全部字段} + prev_hash)`。
 - 事务纪律：事件与业务写入共用调用方 `conn`（同事务）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/test_audit.py`：
 
@@ -1727,12 +1727,12 @@ def test_tamper_detected(engine):
             conn.execute(sa.text("UPDATE audit_events SET details=:d WHERE seq=1"), {"d": '{"x":1}'})
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `python -m pytest tests/unit/test_audit.py -v`
 Expected: FAIL
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `src/brflow/audit/service.py`：
 
@@ -1798,12 +1798,12 @@ class AuditVerifier:
 
 （`append_event` 自行读 last hash，Store 此方法可省——保留与否以实现简洁为准，二选一即可，不重复计链。）
 
-- [ ] **Step 4: 运行确认通过**
+- [x] **Step 4: 运行确认通过**
 
 Run: `python -m pytest tests/unit/test_audit.py -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/audit tests/unit/test_audit.py src/brflow/storage/repo.py
@@ -1822,7 +1822,7 @@ git commit -m "feat(brflow): 审计事件追加+哈希链+verify"
 - Consumes: `ActorContext/Role`（Task 1）、`BrflowError` 族（Task 0）。
 - Produces: `load_identities(path: Path) -> IdentityRegistry`（文件格式：`{"version": 1, "users": [{"user_id","roles","allowed_labels"}]}`；`registry.config_hash -> str`（canonical_hash 整个 JSON）；文件缺失 → `UnknownIdentityError`）；`IdentityRegistry.actor(user_id) -> ActorContext`（未配置 → `UnknownIdentityError`）；`require_role(actor, *roles)`（无 → `PermissionDeniedError`）；`can_see(actor, access_labels: list[str]) -> bool`（**默认拒绝**：资源标签空/缺失 → False；身份 allowed_labels 空 → False；交集非空 → True）；`ensure_visible(actor, access_labels, what: str)`（不可见 → `PermissionDeniedError(what)`）。**放行 = require_role 通过 且 ensure_visible 通过，两者缺一即拒**（组合助手 `authorize(actor, roles, access_labels, what)`）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/test_auth.py`：
 
@@ -1886,12 +1886,12 @@ def test_config_hash_stable(registry):
     assert h1 == registry.config_hash and len(h1) == 64
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `python -m pytest tests/unit/test_auth.py -v`
 Expected: FAIL
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `src/brflow/auth/service.py`：
 
@@ -1954,12 +1954,12 @@ def authorize(actor: ActorContext, *, roles: tuple[Role, ...], access_labels: li
     return True
 ```
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `python -m pytest tests/unit/test_auth.py -v`
 Expected: PASS（4 passed）
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/auth tests/unit/test_auth.py
@@ -1982,7 +1982,7 @@ git commit -m "feat(brflow): 身份注册表+角色+资源 ACL 默认拒绝（�
   - `transition(store, engine, task_id, token, from_status, to_status, actor, note="") -> BuildTask`（校验 (from,to) ∈ TRANSITIONS → `commit_as_executor` 补 status 字段 + 同事务 conn 上 append_event；rowcount False → `StateTransitionError`，含旧执行者被拒场景）；
   - `assert_can_transition(from_status, to_status)`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/test_state_machine.py`：
 
@@ -2035,12 +2035,12 @@ def test_invalid_transition_rejected(settings):
         assert_can_transition("new", "exported")  # 不在转换表
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `python -m pytest tests/unit/test_state_machine.py -v`
 Expected: FAIL
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `src/brflow/pipeline/state_machine.py`：
 
@@ -2094,12 +2094,12 @@ def transition(store: Store, engine, task_id: str, token: str,
     return store.get_task(task_id)
 ```
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `python -m pytest tests/unit/test_state_machine.py -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/pipeline tests/unit/test_state_machine.py
@@ -2128,7 +2128,7 @@ git commit -m "feat(brflow): 任务状态机——转换表、接管换发 token
   - `record_call(store, task_id, stage, adapter, *, model=None, usage=None, duration_ms=0, attempts=1, status="ok", error=None, input_fingerprint="") -> AdapterCall`：**每次调用新建记录，usage 缺失记 `{"status":"unknown"}`，模型调用 `model_id_status="known"`，非模型调用 `"not_applicable"`**；未调用的适配器不产生记录（由调用方保证）。
 - 事务纪律：`record_call` 独立小事务（调用记录与业务结果分属两事务可接受——调用记录是观测数据，不是业务状态；业务结果+checkpoint 同事务由 Task 11 保证）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/test_adapters.py`：
 
@@ -2206,12 +2206,12 @@ def test_fake_adapter_failure_injection():
         fv.understand(None, {}, {})
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `python -m pytest tests/unit/test_adapters.py -v`
 Expected: FAIL
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `src/brflow/adapters/base.py`（Protocol 声明 + `record_call` + `validate_references`；Protocol 签名与 Task 8 Interfaces 一致，docstring 注明 P1 真实实现替换点）：
 
@@ -2425,12 +2425,12 @@ def _empty_understanding(asset, context):
                 adapter_version=u.adapter_version, created_at=utc_now_iso()))
 ```
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `python -m pytest tests/unit/test_adapters.py -v`
 Expected: PASS（6 passed）
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/adapters src/brflow/storage/repo.py tests/unit/test_adapters.py
@@ -2454,7 +2454,7 @@ git commit -m "feat(brflow): 五类适配器（simulated/fake）+调用记录（
   - `version_conflict`（blocking）：相似 ≥0.85 且 `applicability` 不同 → 报告"相似但条件不同，不得自动合并"；
   - `missing_step`：本任务不直接产生（由 flow revise 后的关系校验产生）——保留 kind，生成逻辑放 Task 16 流程检查：`check_flow_completeness(flow_id, flow_version, versions: dict[obj_id, version], approved: set, visible: set) -> list[dict]`（返回缺项描述列表，供 query/导出复用）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/test_checkers.py`：
 
@@ -2502,12 +2502,12 @@ def test_clean_drafts_no_findings():
     assert findings == [] and needs == set()
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `python -m pytest tests/unit/test_checkers.py -v`
 Expected: FAIL
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `src/brflow/pipeline/checkers.py`：
 
@@ -2573,12 +2573,12 @@ def check_flow_completeness(flow_id, flow_version, locked_versions: dict,
     return missing
 ```
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `python -m pytest tests/unit/test_checkers.py -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/pipeline/checkers.py tests/unit/test_checkers.py
@@ -2653,7 +2653,7 @@ git commit -m "feat(brflow): 检查器——冲突/缺上下文/重复候选/版
 
 （mallory 不出现在文件中——以未配置 user_id 测未知身份。）
 
-- [ ] **Step 1: 写 SVG 资产（内容一律含 SIMULATED 水印字样）**
+- [x] **Step 1: 写 SVG 资产（内容一律含 SIMULATED 水印字样）**
 
 `examples/demo/assets/s1_login.svg`（其余同构，改文字）：
 
@@ -2667,11 +2667,11 @@ git commit -m "feat(brflow): 检查器——冲突/缺上下文/重复候选/版
 
 `examples/demo/assets/s2_query.svg` 文本"输入查询条件"；`s4_export.svg` 文本"选择导出格式"；`btn_add_subject.svg` 文本"新增受试者"；`unknown_context.svg` 文本"（无上下文截图）"；`backup_a.svg`/`backup_b.svg` 文本"系统备份 A/B"。
 
-- [ ] **Step 2: 写两个解析 JSON 与身份种子**
+- [x] **Step 2: 写两个解析 JSON 与身份种子**
 
 按上方数据契约逐字写出 `parse_result_manual.json`（含 P1/P2 与 S1–S4，S2 在 P2 出现两次）、`parse_result_blinding.json`（含 sec_blinding 上下文、A/E/D/G 素材、`"document.label": "blinded_sim"` 的章节对象标注——草案 S5 与其资产 `access_labels: ["blinded_sim"]`）、`config/identities.example.json`。
 
-- [ ] **Step 3: 写加载校验测试**
+- [x] **Step 3: 写加载校验测试**
 
 `tests/unit/test_examples.py`：
 
@@ -2723,12 +2723,12 @@ def test_svgs_carry_simulated_mark():
         assert "SIMULATED" in svg.read_text(encoding="utf-8")
 ```
 
-- [ ] **Step 4: 运行确认通过**
+- [x] **Step 4: 运行确认通过**
 
 Run: `python -m pytest tests/unit/test_examples.py -v`
 Expected: PASS（4 passed；本任务以数据校验代替 TDD 红灯——数据文件先行）
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add examples config/identities.example.json tests/unit/test_examples.py
@@ -2754,7 +2754,7 @@ git commit -m "feat(brflow): 虚构样例数据——正常路径+冲突变体�
   - 中断模拟：任一阶段抛异常 → `transition(processing→failed)`（检查点已保留）→ 重新 `run_task` 只处理 checkpoint 中非 done 项。
   - `compute_input_fingerprint(doc_ids, store) -> str`（canonical_hash of [{doc_id, payload_sha256}]）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/test_runner.py`：
 
@@ -2908,12 +2908,12 @@ def test_unknown_actor_rejected(env):
         run_task(store, engine, "nope", registry.actor("mallory"))
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `python -m pytest tests/unit/test_runner.py -v`
 Expected: FAIL（runner 不存在）
 
-- [ ] **Step 3: 实现 runner.py**
+- [x] **Step 3: 实现 runner.py**
 
 `src/brflow/pipeline/runner.py`（完整实现；要点：阶段项级检查点、token 失效即抛、指纹校验）：
 
@@ -3117,17 +3117,17 @@ def _execute_stages(store, engine, task_id, token, actor, fingerprint, adapters)
 
 `Store` 追加辅助（`set_stage_result`/`stage_result` 存 checkpoint 旁路 JSON 列 `stage_results`（build_tasks 增列，迁移 0001 同步补充该列）、`get_asset_by_rel_path_suffix(rel)`（`rel_path LIKE '%.' || rel`）、`understandings_for_task`、`insert_object`/`update_object_hash`/`insert_finding_in_conn`）。**注意**：迁移 0001 在本任务中追加 `build_tasks.stage_results JSON` 列（同文件修改，保持单一初始迁移）。
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `python -m pytest tests/unit/test_runner.py -v`
 Expected: PASS（6 passed）
 
-- [ ] **Step 5: 回归全部既有测试**
+- [x] **Step 5: 回归全部既有测试**
 
 Run: `python -m pytest -q`
 Expected: 全部 PASS（0001 迁移变更不破坏 Task 3 测试）
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/brflow/pipeline/runner.py src/brflow/storage tests/unit/test_runner.py
@@ -3150,7 +3150,7 @@ git commit -m "feat(brflow): pipeline runner——模拟链路、检查点续跑
   - `resolve(store, engine, actor, finding_id, resolution, note="")`：角色=reviewer/admin；OPEN → 目标 resolution（resolved_by_revision 仅在修订后由系统置位——此处允许 escalate/keep_both/reject_draft）；resolve ≠ 批准（不触发任务状态变化）；
   - `invalidate_for_new_version(store, engine, obj_id, new_version)`：返回旧版本批准记录列表（供 draft edit/flow revise 调用方同事务联动——历史保留，不删除；导出校验按 hash 不匹配自然失效）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/test_review_service.py`（复用 Task 11 的 env/_import 构造到 pending_review，节选关键断言）：
 
@@ -3196,12 +3196,12 @@ def test_resolve_is_not_approval(env_with_conflict_task):
 
 （实现测试时以 Task 11 环境的真实 obj_id 查询替换"占位"注释；完整测试文件含上述 5 个用例的可用代码。）
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `python -m pytest tests/unit/test_review_service.py -v`
 Expected: FAIL
 
-- [ ] **Step 3: 实现 service.py**
+- [x] **Step 3: 实现 service.py**
 
 `src/brflow/review/service.py`（要点：approve 幂等先查 `get_review`；任务状态重算逻辑 `maybe_approve_task`——范围内全部对象存在"当前 scope 版本+当前 hash 的有效批准"且该任务 blocking findings 全部 resolution != open → transition；resolve 不调用它）：
 
@@ -3305,12 +3305,12 @@ def resolve(store, engine, actor, finding_id: str, resolution: FindingResolution
 
 `Store.resolve_finding`：UPDATE findings SET resolution/resolved_at/resolved_by（独立小事务可）。
 
-- [ ] **Step 4: 运行测试确认通过 + 全量回归**
+- [x] **Step 4: 运行测试确认通过 + 全量回归**
 
 Run: `python -m pytest -q`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/review tests/unit/test_review_service.py src/brflow/storage/repo.py
@@ -3337,7 +3337,7 @@ git commit -m "feat(brflow): 审核 service——三元组批准/幂等/resolve�
   - `recover_pending(store, exports_dir: Path) -> list[str]`：遍历 preparing 快照——最终文件在且哈希匹配 → 补 ready；只有临时文件 → 保留不动（返回可恢复清单）；哈希不匹配 → 标 failed。**不删除任何临时文件**。
   - 崩溃注入测试点：`write_artifact(..., crash_after="prepare"|"write"|"replace"|"verify")`（仅测试参数，生产调用不传）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/test_file_protocol.py`：
 
@@ -3422,12 +3422,12 @@ def test_corrupted_final_file_marks_failed(tmp_path, settings):
     assert store.get_snapshot("snap_c")["artifact_status"] == "failed"
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `python -m pytest tests/unit/test_file_protocol.py -v`
 Expected: FAIL
 
-- [ ] **Step 3: 实现 files.py**
+- [x] **Step 3: 实现 files.py**
 
 `src/brflow/export/files.py`：
 
@@ -3503,12 +3503,12 @@ def recover_pending(store, exports_dir: Path) -> list[str]:
 
 `Store` 补：`update_snapshot_expected`、`update_snapshot_status_in_conn`、`pending_preparing_snapshots()`（status='preparing'）。
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 Run: `python -m pytest tests/unit/test_file_protocol.py -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/export tests/unit/test_file_protocol.py src/brflow/storage/repo.py
@@ -3531,7 +3531,7 @@ git commit -m "feat(brflow): 文件完成协议——preparing/临时/原子 ren
   - HTML：单文件、**零外部引用**（无 CDN/无外链 CSS/JS）、全部资料内容经 `html.escape`；
   - 写出走 Task 13 文件协议（kind="report"，文件名 `report.html|md|json`）；**不改变任务状态**；记录 attempt + 事件 `export_report`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/unit/test_export_report.py`（复用 Task 11 env，构造 pending_review 任务后导出）：
 
@@ -3571,9 +3571,9 @@ def test_report_does_not_change_task_status(env_with_pending_task):
     assert store.get_task(task_id).status == TaskStatus.PENDING_REVIEW
 ```
 
-- [ ] **Step 2: 运行确认失败** — Run: `python -m pytest tests/unit/test_export_report.py -v`，Expected: FAIL
+- [x] **Step 2: 运行确认失败** — Run: `python -m pytest tests/unit/test_export_report.py -v`，Expected: FAIL
 
-- [ ] **Step 3: 实现 report.py**
+- [x] **Step 3: 实现 report.py**
 
 `src/brflow/export/report.py`（核心；MD/JSON 同数据源不同渲染）：
 
@@ -3660,9 +3660,9 @@ def export_report(store, engine, settings, actor, task_id: str, fmt: str = "html
     return path
 ```
 
-- [ ] **Step 4: 运行确认通过 + 全量回归** — Run: `python -m pytest -q`，Expected: PASS
+- [x] **Step 4: 运行确认通过 + 全量回归** — Run: `python -m pytest -q`，Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/export/report.py tests/unit/test_export_report.py
@@ -3687,7 +3687,7 @@ git commit -m "feat(brflow): 审核报告导出——离线 HTML/MD/JSON、转�
   5. **审核边界**：任务 exported 且请求范围（scope_override）与最近成功快照业务范围**不同** → 自动 `transition(exported→pending_review)` + `ExportInconsistentError("范围/内容已变化，任务回待审核，重审后再导出")`；同范围显式新批次 → 新快照（prev_snapshot_id 关联）；
   6. 包内容：`manifest.json` + `objects/<obj>.json`（含 content_hash）+ `relations/<flow>.json` + `assets/`（复制，校验哈希）+ `report.html`；写出走 Task 13 协议；任务 `approved→exported`（同事务 on_ready：事件+transition）。
 
-- [ ] **Step 1: 写失败测试**（关键用例；env 构造链：导入→run→resolve 冲突→全部 approve→任务 approved）
+- [x] **Step 1: 写失败测试**（关键用例；env 构造链：导入→run→resolve 冲突→全部 approve→任务 approved）
 
 ```python
 def test_package_export_success_and_manifest_consistency(env_approved_task):
@@ -3738,13 +3738,13 @@ def test_blocked_or_unapproved_cannot_export(env_with_pending_task):
         export_package(store, engine, settings, registry.actor("alice"), task_id)
 ```
 
-- [ ] **Step 2: 运行确认失败** — Run: `python -m pytest tests/unit/test_export_package.py -v`，Expected: FAIL
+- [x] **Step 2: 运行确认失败** — Run: `python -m pytest tests/unit/test_export_package.py -v`，Expected: FAIL
 
-- [ ] **Step 3: 实现 package.py**（结构对照 Interfaces 逐条实现；核心顺序：角色→状态→business 组装→一致性→幂等查找（business_hash+ready+文件复核）→范围变化判定（exported 且 override≠最近快照 business → transition 回 pending_review + 报错）→ 新快照 insert+write_artifact(kind="package", on_ready=事件+approved→exported transition)→attempt 记录。资产复制 `shutil.copy2` 到 `assets/<原文件名>` 并回读校验。）
+- [x] **Step 3: 实现 package.py**（结构对照 Interfaces 逐条实现；核心顺序：角色→状态→business 组装→一致性→幂等查找（business_hash+ready+文件复核）→范围变化判定（exported 且 override≠最近快照 business → transition 回 pending_review + 报错）→ 新快照 insert+write_artifact(kind="package", on_ready=事件+approved→exported transition)→attempt 记录。资产复制 `shutil.copy2` 到 `assets/<原文件名>` 并回读校验。）
 
-- [ ] **Step 4: 运行确认通过 + 全量回归** — Run: `python -m pytest -q`，Expected: PASS
+- [x] **Step 4: 运行确认通过 + 全量回归** — Run: `python -m pytest -q`，Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/export/package.py tests/unit/test_export_package.py
@@ -3768,7 +3768,7 @@ git commit -m "feat(brflow): 知识对象包导出——清单一致性、缺资
   - `query_step(store, actor, step_id, version=None, in_flow=None, flow_version=None, mode="preview") -> dict`：单步+配图（资产可见性检查）+前置条件（`--in-flow` 给定则取该流程关系上的 conditions）；`related_flows`：该步骤版本被哪些可见流程引用（含各自 position/conditions）——**共享步骤合并视图去重的载体**；选版规则同上（in_flow 可消歧）；
   - 二者均 `ensure_visible`；直接目标不可见 → `PermissionDeniedError`。
 
-- [ ] **Step 1: 写失败测试**（数据用 Task 10 examples 经 Task 11 run + Task 12 批准构造；断言对照 spec §10）
+- [x] **Step 1: 写失败测试**（数据用 Task 10 examples 经 Task 11 run + Task 12 批准构造；断言对照 spec §10）
 
 ```python
 def test_flow_ordered_full_and_dedup(env_approved_task):
@@ -3819,13 +3819,13 @@ def test_incomplete_flow_flags_missing(env_flow_with_unapproved_step):
     assert r["complete"] is False and any(m["reason"] == "not_approved" for m in r["missing"])
 ```
 
-- [ ] **Step 2: 运行确认失败** — Run: `python -m pytest tests/unit/test_query_service.py -v`，Expected: FAIL
+- [x] **Step 2: 运行确认失败** — Run: `python -m pytest tests/unit/test_query_service.py -v`，Expected: FAIL
 
-- [ ] **Step 3: 实现 service.py**（按 Interfaces 逐条；选版助手 `_select_version(store, actor, obj_id, version, in_flow)`：候选=全部版本中 review_state=approved 且 can_see；显式 version 直接校验批准+可见；in_flow 给定 → 用该流程关系锁定的 step_version；否则恰一 → 取之，多 → AmbiguousVersionError(candidates=[{version, title}])，0 → VersionNotApprovedError。formal 短路返回空集。流程展开：`store.get_flow_relations(flow_id, flow_version)` → 每项 `(step_obj, step_ver)` 做批准+可见判定 → order refs `{step_object_id, step_version, position, conditions, placeholder?}` + objects 载荷（can_see 才入集合）。完整性复用 Task 9 `check_flow_completeness`。）
+- [x] **Step 3: 实现 service.py**（按 Interfaces 逐条；选版助手 `_select_version(store, actor, obj_id, version, in_flow)`：候选=全部版本中 review_state=approved 且 can_see；显式 version 直接校验批准+可见；in_flow 给定 → 用该流程关系锁定的 step_version；否则恰一 → 取之，多 → AmbiguousVersionError(candidates=[{version, title}])，0 → VersionNotApprovedError。formal 短路返回空集。流程展开：`store.get_flow_relations(flow_id, flow_version)` → 每项 `(step_obj, step_ver)` 做批准+可见判定 → order refs `{step_object_id, step_version, position, conditions, placeholder?}` + objects 载荷（can_see 才入集合）。完整性复用 Task 9 `check_flow_completeness`。）
 
-- [ ] **Step 4: 运行确认通过 + 全量回归** — Run: `python -m pytest -q`，Expected: PASS
+- [x] **Step 4: 运行确认通过 + 全量回归** — Run: `python -m pytest -q`，Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/query tests/unit/test_query_service.py
@@ -3845,7 +3845,7 @@ git commit -m "feat(brflow): 查询 service——版本锁定/选版消歧/去�
 - Produces: `main(argv: list[str] | None = None) -> int`；子命令与参数完全对应 spec §4.4 表（init/db upgrade/import-docs/task create|list|show|run|resume/review list|show|approve|reject|resolve/draft edit/flow revise/export report|package/query flow|step/audit verify/migrate-db --check/publish）；`publish` 输出"P2+ 预留"并返回 2；所有受控命令 `--as-user` 必填；错误统一 `except BrflowError as e: print(str(e), file=sys.stderr); return 1`。
 - CLI 层职责：参数解析 + 依赖组装（`load_settings→make_engine→Store→load_identities→actor`）+ 中文结果打印；业务规则一律在 service 层。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/e2e/test_cli_guard.py`（Review Focus #1/#3）：
 
@@ -3937,9 +3937,9 @@ def test_draft_edit_creates_v2_and_flow_revise(tmp_path):
     assert "flow_version=2" in r.stdout
 ```
 
-- [ ] **Step 2: 运行确认失败** — Run: `python -m pytest tests/e2e -v`，Expected: FAIL
+- [x] **Step 2: 运行确认失败** — Run: `python -m pytest tests/e2e -v`，Expected: FAIL
 
-- [ ] **Step 3: 实现 cli.py**
+- [x] **Step 3: 实现 cli.py**
 
 装配骨架（每个 service 调用一行，业务逻辑零内联；完整实现按 §4.4 表逐命令补齐）：
 
@@ -4049,9 +4049,9 @@ def open_store(settings: Settings) -> tuple[Store, object]:
     return Store(engine, settings), load_identities(settings.identities_file)
 ```
 
-- [ ] **Step 4: 运行测试确认通过 + 全量回归** — Run: `python -m pytest -q`，Expected: PASS（含子进程守卫路径）
+- [x] **Step 4: 运行测试确认通过 + 全量回归** — Run: `python -m pytest -q`，Expected: PASS（含子进程守卫路径）
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/cli.py src/brflow/bootstrap.py tests/e2e/
@@ -4070,7 +4070,7 @@ git commit -m "feat(brflow): CLI 全量子命令装配——init 守卫/隔离�
 **Interfaces:**
 - Produces: `migrate_check(store) -> {"tables": {...计数}, "object_hash_mismatches": [...], "statement": "SQLite 自测，仅证明导出/校验逻辑，不代表 MySQL 兼容"}`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/e2e/test_cli_cases_gij.py`（环境构造复用 CLI 链路 helper：`_build_approved_world(tmp_path, conflicts=True)`）：
 
@@ -4112,13 +4112,13 @@ def test_case_j_snapshot_immutable_and_audit_verify(tmp_path):
     assert r.returncode == 0 and "不代表 MySQL 兼容" in r.stdout
 ```
 
-- [ ] **Step 2: 运行确认失败** — Run: `python -m pytest tests/e2e/test_cli_cases_gij.py -v`，Expected: FAIL
+- [x] **Step 2: 运行确认失败** — Run: `python -m pytest tests/e2e/test_cli_cases_gij.py -v`，Expected: FAIL
 
-- [ ] **Step 3: 实现**（`migrate_check.py` 按签名实现：遍历 13 张表 `SELECT *` → canonical JSON 计数、逐对象重算 content_hash 比对、返回声明字段；CLI 分发按 Task 17 模式。）
+- [x] **Step 3: 实现**（`migrate_check.py` 按签名实现：遍历 13 张表 `SELECT *` → canonical JSON 计数、逐对象重算 content_hash 比对、返回声明字段；CLI 分发按 Task 17 模式。）
 
-- [ ] **Step 4: 运行确认通过 + 全量回归** — Run: `python -m pytest -q`，Expected: PASS
+- [x] **Step 4: 运行确认通过 + 全量回归** — Run: `python -m pytest -q`，Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/cli.py src/brflow/storage/migrate_check.py tests/e2e/test_cli_cases_gij.py
@@ -4144,7 +4144,7 @@ git commit -m "feat(brflow): CLI 查询/审计/迁移校验 + G/I/J 案例端到
     - **零副作用**：不写任何表、不调 Publisher；
   - `sdk_http.md`：协议说明（`POST /{agent_id}/invoke`、头 `Authorization: Bearer`+`x-user-id`+`x-language`、体 `{message, thread_id, user_id}`、响应 `{type:"ai", content, run_id}`）+ 边界（身份必须来自受信校验；现中台接入器仅 content→answer、anchors 默认空；本项目旁路证据留 raw_output 不被识别，不伪造 anchors/tool_calls/cot；服务端实现属 P3，且必须强制 formal）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `tests/contract/test_contract_handler.py`（案例 K）：
 
@@ -4193,13 +4193,13 @@ def test_usage_not_inherited_across_calls(settings):
 
 （最后一个测试在 P0 的实际断言：`len(store.list_adapter_calls("any")) == 0`——契约路径不产生调用记录；P1 替换为真实断言。）
 
-- [ ] **Step 2: 运行确认失败** — Run: `python -m pytest tests/contract -v`，Expected: FAIL
+- [x] **Step 2: 运行确认失败** — Run: `python -m pytest tests/contract -v`，Expected: FAIL
 
-- [ ] **Step 3: 实现 handler.py 与 sdk_http.md**（handler 按 Interfaces 逐条；`_table_counts` 为测试 helper：13 张表 `SELECT COUNT(*)`；sdk_http.md 按 Produces 描述逐条写出，含"CLI 默认 preview，未来正式 HTTP 入口必须显式 formal"与"契约样例使用固定测试指令，不宣称自然语言意图识别"）。
+- [x] **Step 3: 实现 handler.py 与 sdk_http.md**（handler 按 Interfaces 逐条；`_table_counts` 为测试 helper：13 张表 `SELECT COUNT(*)`；sdk_http.md 按 Produces 描述逐条写出，含"CLI 默认 preview，未来正式 HTTP 入口必须显式 formal"与"契约样例使用固定测试指令，不宣称自然语言意图识别"）。
 
-- [ ] **Step 4: 运行确认通过 + 全量回归** — Run: `python -m pytest -q`，Expected: PASS
+- [x] **Step 4: 运行确认通过 + 全量回归** — Run: `python -m pytest -q`，Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/brflow/contracts tests/contract
@@ -4219,11 +4219,11 @@ git commit -m "feat(brflow): sdk_http 契约——进程内 handler、formal 空
 **Interfaces:**
 - Produces: Skill 草案与交付文档。
 
-- [ ] **Step 1: 实核 OpenCode 技能格式**
+- [x] **Step 1: 实核 OpenCode 技能格式**
 
 读取本机已安装技能样例（如 `C:\Users\SH-PC-000123\.cache\opencode\npm\git-superpowers-*\node_modules\superpowers\skills\brainstorming\SKILL.md` 等 2–3 个），记录 frontmatter 约定（`name`、`description` 字段及长度/命名风格）到提交说明；**无法读取时**在 SKILL.md 头部标注"格式未核验草案"。
 
-- [ ] **Step 2: 写 SKILL.md**（按核实的格式；内容必须包含，全部中文）
+- [x] **Step 2: 写 SKILL.md**（按核实的格式；内容必须包含，全部中文）
 
 ```markdown
 ---
@@ -4255,7 +4255,7 @@ description: 操作 Better Rag flow（BR flow）富媒体知识库建设工具�
 本 Skill 为项目内草案（`skills/brflow/`），**未安装**到 OpenCode 用户技能目录；安装需手动复制并重启会话。格式已对照本机 OpenCode 已安装技能核验（见提交记录）。
 ```
 
-- [ ] **Step 3: 写测试**
+- [x] **Step 3: 写测试**
 
 `tests/unit/test_skill_draft.py`：
 
@@ -4280,15 +4280,15 @@ def test_usage_doc_exists():
     assert (ROOT / "docs" / "业务数据与规程待确认.md").exists()
 ```
 
-- [ ] **Step 4: 运行确认通过** — Run: `python -m pytest tests/unit/test_skill_draft.py -v`，Expected: PASS
+- [x] **Step 4: 运行确认通过** — Run: `python -m pytest tests/unit/test_skill_draft.py -v`，Expected: PASS
 
-- [ ] **Step 5: 写三份交付文档**
+- [x] **Step 5: 写三份交付文档**
 
 1. `docs/brflow-使用说明.md`：安装（`pip install -e .` / wheel）、init、完整链路命令示例（用 examples 数据）、每个命令的输入输出、故障排查（对应 Skill 失败处理）、P0 模拟能力清单（哪些是模拟：全部适配器/身份/发布；哪些真实：SQLite 状态、哈希、状态机、ACL、导出协议）。
 2. `docs/brflow-复用清单.md`：对 EvalHub--v.3 的借鉴点（FakeLLM 注入式测试模式→fake 适配器；追加审计+哈希链思想→audit；默认拒绝权限原则→auth；中断识别思想→checkpoint；执行时快照思想→export snapshot），每条注明参考路径与"仅参考模式，未复制代码"；如未来提取代码将补来源与许可说明。
 3. `docs/业务数据与规程待确认.md`：按 spec §18 逐条列出（已确认行业背景；待确认五项），注明"不阻塞 P0 虚构数据开发"。
 
-- [ ] **Step 6: README 追加链接**（仅追加一节，不动既有内容）
+- [x] **Step 6: README 追加链接**（仅追加一节，不动既有内容）
 
 ```markdown
 ## 开发中：Better Rag flow（BR flow）知识库建设 Agent
@@ -4296,7 +4296,7 @@ def test_usage_doc_exists():
 P0 离线骨架已就绪：见 `docs/brflow-使用说明.md`；设计文档见 `docs/superpowers/specs/2026-10-23-brflow-agent-design.md`。
 ```
 
-- [ ] **Step 7: 实际运行一次完整示例（交付证据）**
+- [x] **Step 7: 实际运行一次完整示例（交付证据）**
 
 ```bash
 # 在全新临时目录执行（记录真实命令与输出到 docs/brflow-使用说明.md 末尾"实际运行记录"节）
@@ -4315,7 +4315,7 @@ python -m pytest -q   # 全量测试
 
 记录：每条命令的真实输出摘要；与"计划执行"区分，未执行的步骤明确标注未执行。
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add skills/brflow docs/brflow-使用说明.md docs/brflow-复用清单.md docs/业务数据与规程待确认.md README.md tests/unit/test_skill_draft.py

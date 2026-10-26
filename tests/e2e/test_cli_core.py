@@ -209,3 +209,24 @@ def test_viewer_cannot_import_or_run_tasks(tmp_path):
     # 全链无任何写入：admin 视角确认无任务产生
     r = run_cli(["task", "list", "--as-user", "alice"], cwd=tmp_path)
     assert r.returncode == 0 and "暂无任务" in r.stdout
+
+
+# ---- T20 交付期回归：query --mode formal 文本渲染（formal 恒空集+原因，无裸 traceback） ----
+# 缺陷背景：_formal_result() 不含 mode 键，_render_query 短路分支取 result['mode'] 抛 KeyError；
+# 修复：渲染分支固定输出"模式：formal"（src/brflow/cli.py，见交付说明）。
+
+def test_query_formal_text_render_empty_with_reason(tmp_path):
+    _init(tmp_path)
+    doc_id = _import_demo(tmp_path)
+    task_id = _create_and_run(tmp_path, doc_id)
+    for oid in _pending_object_ids(tmp_path, task_id):
+        run_cli(["review", "approve", oid, "--version", "1", "--as-user", "bob"], cwd=tmp_path)
+    r = run_cli(["query", "flow", "obj_nope", "--mode", "formal",
+                 "--as-user", "bob"], cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "模式：formal" in r.stdout and "空集" in r.stdout and "原因" in r.stdout
+    assert "Traceback" not in (r.stdout + r.stderr)
+    r = run_cli(["query", "step", "obj_nope", "--mode", "formal",
+                 "--as-user", "bob"], cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "空集" in r.stdout and "Traceback" not in (r.stdout + r.stderr)

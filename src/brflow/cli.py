@@ -485,7 +485,8 @@ def _cmd_query(args, settings, store, actor) -> int:
 
 def _render_query(result: dict) -> str:
     if result.get("results") == [] and "reason" in result:  # formal 短路
-        return f"模式：{result['mode']}\n结果：空集\n原因：{result['reason']}"
+        # _formal_result() 不含 mode 键（query/service.py），文本渲染按 formal 呈现
+        return f"模式：formal\n结果：空集\n原因：{result['reason']}"
     lines: list[str] = []
     if "flow" in result:  # flow 展开
         flow = result["flow"]
