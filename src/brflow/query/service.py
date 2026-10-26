@@ -8,7 +8,8 @@
   不取最新（案例 H：步骤出 v2 后流程 v1 仍返回锁定的 v1 内容）；
 - 选版：显式 version 直接校验批准+可见；否则恰一合格版本取之，0 →
   VersionNotApprovedError，>1 → AmbiguousVersionError（候选已过 ACL）；
-  in_flow 给定时用该流程关系锁定的步骤版本消歧；
+  in_flow 给定时先校验流程版本（显式 flow_version 不免检）再用其关系锁定
+  步骤版本；
 - ACL：直接目标不可见 → PermissionDeniedError；展开中不可见步骤 → 占位
   {"placeholder": True, "note": "无权限（已过滤）"}（不泄漏 ID/标题/来源/图片路径，
   与 T14 报告同一措辞；计划测试断言占位不含 object_id 键，故不采用报告的
@@ -22,8 +23,8 @@
 - 查询为只读操作：不写库、不改状态（计划未要求查询审计事件，未添加）。
 """
 from ..auth.service import can_see, ensure_visible
-from ..errors import (AmbiguousVersionError, PermissionDeniedError,
-                      VersionNotApprovedError)
+from ..errors import (AmbiguousVersionError, BrflowError,
+                      PermissionDeniedError, VersionNotApprovedError)
 from ..models.enums import ReviewState
 from ..models.objects import ObjectVersion
 from ..pipeline.checkers import check_flow_completeness
@@ -46,7 +47,8 @@ def _select_version(store, actor, obj_id: str, version: int | None = None,
     （候选已过 ACL），0 → VersionNotApprovedError。
     """
     if in_flow is not None and version is None:
-        fv = flow_version if flow_version is not None else _select_version(store, actor, in_flow).version
+        # 流程版本（含显式 flow_version）先过批准+可见校验，再据其关系锁定步骤版本
+        fv = _select_version(store, actor, in_flow, version=flow_version).version
         locked = [r for r in store.get_flow_relations(in_flow, fv)
                   if r.step_object_id == obj_id]
         if not locked:
@@ -99,6 +101,12 @@ def _object_payload(store, actor, v: ObjectVersion) -> dict:
     return payload
 
 
+def _check_mode(mode: str) -> None:
+    """mode 兜底校验（service 层不信任调用方，HTTP/CLI 入口前仍应各自约束）。"""
+    if mode not in ("preview", "formal"):
+        raise BrflowError(f"未知查询模式：{mode}（仅支持 preview|formal）")
+
+
 def query_flow(store, actor, flow_id: str, version: int | None = None,
                mode: str = "preview") -> dict:
     """流程查询：按 flow_steps 关系快照展开步骤（position 有序）。
@@ -108,6 +116,7 @@ def query_flow(store, actor, flow_id: str, version: int | None = None,
     返回 {mode, flow, objects: {obj_id@ver: payload}（去重集合）, order: [refs],
     complete, missing[, note]}。
     """
+    _check_mode(mode)
     if mode == "formal":
         return _formal_result()
     flow = _select_version(store, actor, flow_id, version)
@@ -156,10 +165,12 @@ def query_step(store, actor, step_id: str, version: int | None = None,
                mode: str = "preview") -> dict:
     """单步查询：目标步骤 + 配图 + 前置条件 + related_flows（不展开全流程）。
 
-    in_flow 给定 → 取该流程关系上的 position/conditions 作为前置（版本按关系
-    锁定，可消歧）；related_flows = 该步骤版本被哪些已批准且可见的流程引用
-    （含各自 position/conditions），是共享步骤合并视图去重的载体。
+    in_flow 给定 → 先按与自动选版相同的规则校验该流程版本（存在+可见+已批准，
+    显式 flow_version 不免检），再取该流程关系上的 position/conditions 作为前置
+    （版本按关系锁定，可消歧）；related_flows = 该步骤版本被哪些已批准且可见的
+    流程引用（含各自 position/conditions），是共享步骤合并视图去重的载体。
     """
+    _check_mode(mode)
     if mode == "formal":
         return _formal_result()
     step = _select_version(store, actor, step_id, version, in_flow, flow_version)
@@ -170,7 +181,9 @@ def query_step(store, actor, step_id: str, version: int | None = None,
         "related_flows": [],
     }
     if in_flow is not None:
-        fv = flow_version if flow_version is not None else _select_version(store, actor, in_flow).version
+        # 显式 flow_version 走同一校验路径：未批准/不可见/不存在的流程版本一律拒绝
+        fv_obj = _select_version(store, actor, in_flow, version=flow_version)
+        fv = fv_obj.version
         refs = [r for r in store.get_flow_relations(in_flow, fv)
                 if r.step_object_id == step_id and r.step_version == step.version]
         if not refs:

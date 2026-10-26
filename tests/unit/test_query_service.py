@@ -19,8 +19,9 @@ from pathlib import Path
 import pytest
 
 from brflow.auth.service import load_identities
-from brflow.errors import (AmbiguousVersionError, PermissionDeniedError,
-                           UnknownIdentityError, VersionNotApprovedError)
+from brflow.errors import (AmbiguousVersionError, BrflowError,
+                           PermissionDeniedError, UnknownIdentityError,
+                           VersionNotApprovedError)
 from brflow.hashing import canonical_hash, object_content_payload
 from brflow.models.enums import ObjectType, ReviewState, TaskStatus
 from brflow.models.objects import ObjectVersion
@@ -122,8 +123,10 @@ def _insert_step(store, title: str, body: str, access_labels: list[str],
 
 
 def _insert_flow(store, engine, registry, title: str, rel_specs: list[tuple],
-                 access_labels: list[str] | None = None):
-    """手工落流程对象（pending_review）+ 流程关系，再经 approve 服务批准。
+                 access_labels: list[str] | None = None,
+                 approve_flow: bool = True):
+    """手工落流程对象（pending_review）+ 流程关系；approve_flow=True 时经 approve
+    服务批准，False 时保留 pending_review（显式 flow_version 校验用）。
 
     rel_specs: [(step_object_id, step_version, position, conditions)]；
     content_hash 含关系快照（与 runner 的流程哈希口径一致）。
@@ -141,7 +144,8 @@ def _insert_flow(store, engine, registry, title: str, rel_specs: list[tuple],
     payload = object_content_payload(flow, {}, relation_snapshot=[r.model_dump() for r in rels])
     store.insert_object(flow, canonical_hash(payload))
     store.replace_flow_relations(flow_id, 1, rels)
-    approve(store, engine, bob, flow_id, 1)
+    if approve_flow:
+        approve(store, engine, bob, flow_id, 1)
     return flow_id
 
 
@@ -182,6 +186,19 @@ def env_two_approved_versions(env_approved_world):
     _revise_step_to_v2(store, s2.object_id, ReviewState.PENDING_REVIEW)
     approve(store, engine, registry.actor("bob"), s2.object_id, 2)
     return store, engine, registry, task, s2.object_id
+
+
+@pytest.fixture()
+def env_pending_flow(env_approved_world):
+    """未批准流程 P5（pending_review）引用已批准步骤——显式 flow_version 路径的
+    复现环境（评审修复：显式版本同样必须过流程的批准+可见校验）。"""
+    store, engine, registry, task = env_approved_world
+    s2 = _one(store, task, S2_TITLE)
+    p5_id = _insert_flow(
+        store, engine, registry, "未发布流程（虚构）",
+        [(s2.object_id, 1, 1, {"secret": "未批准流程的机密条件（虚构）"})],
+        approve_flow=False)
+    return store, engine, registry, task, p5_id, s2.object_id
 
 
 @pytest.fixture()
@@ -365,3 +382,44 @@ def test_incomplete_flow_flags_missing(env_flow_with_unapproved_step):
     # 未批准内容不进入可检索对象集合（P0：approved 即已发布）
     assert all(k.split("@")[0] != s9_id for k in r["objects"])
     assert "流程可能不完整" in r["note"]
+
+
+# ---- 评审修复：显式 flow_version 同样必须过流程的批准+可见校验 ----
+
+def test_explicit_flow_version_still_requires_approval(env_pending_flow):
+    store, engine, registry, task, p5_id, s2_id = env_pending_flow
+    alice = registry.actor("alice")
+
+    # 显式 flow_version ≠ 免检：未批准流程 → 拒绝（拒绝理由为"未批准"，
+    # 与版本不存在/未引用措辞区分），未发布流程的关系条件不得泄漏
+    with pytest.raises(VersionNotApprovedError) as ei:
+        query_step(store, alice, s2_id, in_flow=p5_id, flow_version=1)
+    assert "未批准" in str(ei.value)
+    assert "机密条件" not in str(ei.value)
+    # 自动选版路径同规则（既有行为，回归钉住）
+    with pytest.raises(VersionNotApprovedError):
+        query_step(store, alice, s2_id, in_flow=p5_id)
+    # 版本不存在 → 单独措辞（"不存在"），不混为"未引用"
+    with pytest.raises(VersionNotApprovedError) as ei2:
+        query_step(store, alice, s2_id, in_flow=p5_id, flow_version=99)
+    assert "不存在" in str(ei2.value) and "未引用" not in str(ei2.value)
+
+    # 批准该流程后同一调用成功（重开路径不堵死），前置条件正常返回
+    approve(store, engine, registry.actor("bob"), p5_id, 1)
+    r = query_step(store, alice, s2_id, in_flow=p5_id, flow_version=1)
+    assert r["in_flow"][0]["flow_id"] == p5_id
+    assert r["in_flow"][0]["flow_version"] == 1
+    assert r["in_flow"][0]["conditions"] == {"secret": "未批准流程的机密条件（虚构）"}
+
+
+# ---- 建议改进：mode 参数 service 层兜底校验 ----
+
+def test_invalid_mode_rejected(env_approved_world):
+    store, engine, registry, task = env_approved_world
+    alice = registry.actor("alice")
+    p1 = _one(store, task, P1_TITLE)
+
+    with pytest.raises(BrflowError, match="preview\\|formal"):
+        query_flow(store, alice, p1.object_id, mode="auto")
+    with pytest.raises(BrflowError, match="preview\\|formal"):
+        query_step(store, alice, p1.object_id, mode="")
