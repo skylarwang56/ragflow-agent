@@ -347,6 +347,12 @@ class Store:
         return t.stage_results.get(key)
 
     def update_task(self, t: BuildTask) -> None:
+        """整行无条件更新（含 status）。
+
+        仅供测试 roundtrip 与诊断使用——业务代码一律不得调用：
+        状态推进必须走 state_machine.transition / transition_in_conn，
+        执行者提交必须走 commit_as_executor，否则绕过 run_token 并发保护。
+        """
         with self.engine.begin() as conn:
             conn.execute(build_tasks.update().where(
                 build_tasks.c.id == t.task_id).values(

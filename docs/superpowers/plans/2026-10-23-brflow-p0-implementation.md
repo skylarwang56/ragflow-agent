@@ -4115,6 +4115,7 @@ def test_case_j_snapshot_immutable_and_audit_verify(tmp_path):
 - [x] **Step 2: 运行确认失败** — Run: `python -m pytest tests/e2e/test_cli_cases_gij.py -v`，Expected: FAIL
 
 - [x] **Step 3: 实现**（`migrate_check.py` 按签名实现：遍历 13 张表 `SELECT *` → canonical JSON 计数、逐对象重算 content_hash 比对、返回声明字段；CLI 分发按 Task 17 模式。）
+  > ⚠️ **实际交付为迁移版本三态检查**（未初始化/落后/一致），全量逻辑导出+逐对象哈希复核收敛为 P1——T18 评审核实计划测试代码未绑定全量复核断言，裁定收敛合规但属 P0 承诺削减，**待用户知悉确认**。详见 `docs/brflow-交付说明.md` §1.1。
 
 - [x] **Step 4: 运行确认通过 + 全量回归** — Run: `python -m pytest -q`，Expected: PASS
 

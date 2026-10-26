@@ -52,7 +52,11 @@ def acquire(store: Store, task_id: str, from_statuses: set[str],
 
 def transition(store: Store, engine, task_id: str, token: str,
                from_status: str, to_status: str, actor: str, note: str = "") -> BuildTask:
-    """校验转换 → run_token 条件写推进状态 → 同事务追加审计事件。
+    """校验转换 → run_token 条件写推进状态 → 追加审计事件。
+
+    注意：状态提交与审计事件分属两个事务（P0 已知崩溃窗口，见交付说明 §1.6(b)）；
+    同事务版本见 transition_in_conn（供修订/导出等需要在业务事务内推进的调用方）。
+    失败（含旧执行者）抛 StateTransitionError，不产生任何写入。
 
     commit_as_executor 只 patch {"status": ...}（不含 checkpoint，无完整性问题）。
     返回提交后的最新任务快照。提交被拒（含旧执行者）→ StateTransitionError。

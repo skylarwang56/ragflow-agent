@@ -46,6 +46,15 @@
 - `tests/unit/test_diagnostics.py` 的损坏注入探针（翻转 DB 字节）记录在**测试 docstring/注释**中，提交正文未单独说明——以测试文件为准。
 - 小改进 backlog：`doctor` 对 `head_revision` 异常无设防；迁移版本断言硬编码 `"0001"`（新增迁移后需同步改测试）。
 
+### 1.7a 整分支终审补记（2026-10-26，均不阻塞合入）
+
+- **`rowid` 方言耦合（4 处）**：`repo.py` ×3、`package.py` ×1 的 `ORDER BY rowid` 为 SQLite 专有（均有同秒排序稳定性的代码内理由），与 spec §5.6 方言纪律有张力；P1 建议改显式自增列或迁移时逐一适配。
+- **`Store.update_task` 潜在旁路**：整行无条件更新（含 status），生产代码零调用、仅测试 roundtrip 使用；已在 docstring 标注"业务状态一律走状态机"。P1 可考虑从 Protocol 移除。
+- **`transition()` 与事件分属两事务**：docstring 已更正为如实描述（本提交）；同事务方向见 §1.6(b)。
+- **spec §16 DoD 第 4 项"报告/包样例"未入库**：以使用说明 §7 真实运行记录 + 测试产物替代，未单独落 `examples/` 样例文件。
+- **spec §15.3 wheel 安装冒烟未留记录**：终审已人工构建 wheel 复核（migrations 与 contracts 资源确实随包，§5.2"随包分发"实质成立）；建议 P1 补可重复冒烟脚本。
+- **package 导出资源级 ACL 待 P1 决策**：当前仅角色门禁（计划如此）；P1 formal 有内容时与 §1.2 findings ACL 一并决策。
+
 ### 1.8 Task 20 交付期修复（笔误级，注明）
 
 - **缺陷**：`brflow query --mode formal`（文本输出）崩溃裸 traceback（`KeyError: 'mode'`）——`_formal_result()`（`src/brflow/query/service.py`）不含 `mode` 键，CLI 渲染分支（`src/brflow/cli.py::_render_query`）却取 `result['mode']`。JSON 输出路径不受影响；单测只覆盖 service 层，e2e 未跑过 formal 文本渲染，故此前未发现。
