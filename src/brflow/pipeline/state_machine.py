@@ -13,6 +13,7 @@ from ..audit.service import append_event
 from ..errors import StateTransitionError
 from ..models.tasks import BuildTask
 from ..storage.repo import Store
+from ..storage.tables import build_tasks
 from ..util import utc_now_iso
 
 # 键=(from, to)，值=触发说明。publishing/published 为 P2+ 预留，不进转换表。
@@ -67,3 +68,27 @@ def transition(store: Store, engine, task_id: str, token: str,
                      details={"from": from_status, "to": to_status, "note": note,
                               "at": utc_now_iso()})
     return store.get_task(task_id)
+
+
+def transition_in_conn(conn, task_id: str, token: str, from_status: str,
+                       to_status: str, actor: str, note: str = "") -> None:
+    """在**调用方事务的 conn** 上校验白名单并条件推进状态 + 追加事件。
+
+    与 transition 的差异：不另开事务——状态推进、审计事件与调用方业务写入
+    （对象包导出场景为快照 ready）同事务提交，满足"业务变更 + 状态推进 +
+    审计事件 = 同一事务"纪律。条件写未命中 → StateTransitionError，
+    调用方事务整体回滚（快照保持 preparing，可恢复）。
+    """
+    assert_can_transition(from_status, to_status)
+    stmt = build_tasks.update().where(
+        build_tasks.c.id == task_id,
+        build_tasks.c.run_token == token,
+        build_tasks.c.status == from_status,
+    ).values(status=to_status, updated_at=utc_now_iso())
+    if conn.execute(stmt).rowcount != 1:
+        raise StateTransitionError(
+            f"提交被拒：任务 {task_id} 不再处于 {from_status}，或执行者已失效（被新执行者接管）")
+    append_event(conn, actor=actor, action="task_transition",
+                 entity_type="task", entity_id=task_id,
+                 details={"from": from_status, "to": to_status, "note": note,
+                          "at": utc_now_iso()})
