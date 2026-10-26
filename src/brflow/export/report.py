@@ -13,6 +13,7 @@
 """
 import html
 import json
+from pathlib import Path
 
 from ..audit.service import append_event
 from ..auth.service import can_see, require_role
