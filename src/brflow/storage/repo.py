@@ -315,8 +315,17 @@ class Store:
         with self.engine.connect() as conn:
             row = conn.execute(build_tasks.select().where(
                 build_tasks.c.id == task_id)).mappings().first()
-        if not row:
-            return None
+        return self._to_task(row) if row else None
+
+    def list_tasks(self) -> list[BuildTask]:
+        """全部任务（CLI task list / review list 用；同秒按插入序 rowid 稳定返回）。"""
+        with self.engine.connect() as conn:
+            rows = conn.execute(build_tasks.select().order_by(
+                build_tasks.c.created_at, text("rowid"))).mappings().all()
+        return [self._to_task(r) for r in rows]
+
+    @staticmethod
+    def _to_task(row) -> BuildTask:
         checkpoint = None
         if row["checkpoint"]:
             data = dict(row["checkpoint"])
@@ -456,18 +465,33 @@ class Store:
             rows = conn.execute(findings.select().where(
                 findings.c.task_id == task_id).order_by(
                 findings.c.created_at, findings.c.id)).mappings().all()
-        return [Finding(finding_id=r["id"], task_id=r["task_id"], kind=r["kind"],
-                        severity=r["severity"], subject_type=r["subject_type"],
-                        subject_id=r["subject_id"], subject_version=r["subject_version"],
-                        evidence=r["evidence"], resolution=r["resolution"]) for r in rows]
+        return [self._to_finding(r) for r in rows]
+
+    def get_finding(self, finding_id: str) -> Finding | None:
+        with self.engine.connect() as conn:
+            row = conn.execute(findings.select().where(
+                findings.c.id == finding_id)).mappings().first()
+        return self._to_finding(row) if row else None
+
+    @staticmethod
+    def _to_finding(row) -> Finding:
+        return Finding(finding_id=row["id"], task_id=row["task_id"], kind=row["kind"],
+                       severity=row["severity"], subject_type=row["subject_type"],
+                       subject_id=row["subject_id"], subject_version=row["subject_version"],
+                       evidence=row["evidence"], resolution=row["resolution"])
 
     def resolve_finding(self, finding_id: str, resolution, actor: str, at: str) -> None:
         with self.engine.begin() as conn:
-            conn.execute(text(
-                "UPDATE findings SET resolution=:r, resolved_at=:at, resolved_by=:by "
-                "WHERE id=:i"),
-                {"r": resolution.value if hasattr(resolution, "value") else resolution,
-                 "at": at, "by": actor, "i": finding_id})
+            self.resolve_finding_in_conn(conn, finding_id, resolution, actor, at)
+
+    def resolve_finding_in_conn(self, conn, finding_id: str, resolution,
+                                actor: str, at: str) -> None:
+        """在调用方事务的 conn 上更新 finding 决议（flow revise 同事务纪律）。"""
+        conn.execute(text(
+            "UPDATE findings SET resolution=:r, resolved_at=:at, resolved_by=:by "
+            "WHERE id=:i"),
+            {"r": resolution.value if hasattr(resolution, "value") else resolution,
+             "at": at, "by": actor, "i": finding_id})
 
     # ---- export snapshots / attempts ----
     def insert_snapshot(self, row: dict) -> None:

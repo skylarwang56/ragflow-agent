@@ -30,16 +30,19 @@ def make_engine(db_url: str) -> Engine:
         )
     engine = create_engine(db_url, connect_args={"check_same_thread": False})
     event.listen(engine, "connect", _sqlite_connect)
-    with engine.connect() as conn:  # create_engine 惰性建连 → 显式检查
-        try:
+    try:
+        with engine.connect() as conn:  # create_engine 惰性建连 → 显式检查
             conn.execute(text("SELECT 1"))
-        except DatabaseError as exc:
-            if _is_corruption(exc):
-                raise StorageCorruptError(
-                    "数据库文件损坏（" + str(exc) + "）。"
-                    "请使用 brflow init --isolate-corrupted 隔离后重建；不得静默继续。"
-                ) from exc
-            raise
+    except DatabaseError as exc:
+        # 打开失败即抛弃引擎：池内失效连接的文件句柄不关闭，Windows 下会阻止
+        # init --isolate-corrupted 的改名隔离（实测 WinError 32）
+        engine.dispose()
+        if _is_corruption(exc):
+            raise StorageCorruptError(
+                "数据库文件损坏（" + str(exc) + "）。"
+                "请使用 brflow init --isolate-corrupted 隔离后重建；不得静默继续。"
+            ) from exc
+        raise
     return engine
 
 

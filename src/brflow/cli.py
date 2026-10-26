@@ -1,2 +1,497 @@
+"""brflow CLI（计划 Task 17）：参数解析 + 依赖组装 + 中文结果打印。
+
+边界（plan Task 17 / spec §4.4）：
+- 业务规则一律在 service 层；本模块只做参数解析、依赖组装（load_settings →
+  open_store → actor）与中文结果打印，不做业务判断；
+- 错误统一 ``except BrflowError`` → stderr 中文 + 退出码 1；不裸 traceback；
+- 所有受控命令 ``--as-user`` 必填，未知身份默认拒绝（UnknownIdentityError → 1）；
+- ``publish`` 为 P2+ 预留：明确提示不接入发布通道，退出码 2；
+- ``migrate-db --check`` 属 Task 18（migrate_check 模块落地后在 T18 接入分发）；
+- export package 输出展示目标 dataset（P0 为 SIMULATED 声明）与对象版本清单
+  （复用快照 manifest）——满足"发布前展示目标与版本"的可追溯基础。
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .audit.service import AuditVerifier
+from .auth.service import can_see, require_role
+from .bootstrap import init_store, open_store, upgrade_store
+from .config import Settings, load_settings
+from .errors import BrflowError
+from .export.package import export_package
+from .export.report import export_report
+from .models.enums import FindingResolution, Role, TaskStatus
+from .models.tasks import BuildTask
+from .pipeline.ingest import register_document
+from .pipeline.runner import run_task
+from .query.service import query_flow, query_step
+from .review.revision import edit_draft, revise_flow
+from .review.service import approve, reject, resolve
+from .storage import ids
+
+
 def main(argv: list[str] | None = None) -> int:
-    raise SystemExit("brflow 尚未实现（当前为脚手架阶段）")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args = _build_parser().parse_args(argv)
+    try:
+        return _dispatch(args)
+    except BrflowError as e:
+        print(f"错误：{e}", file=sys.stderr)
+        return 1
+
+
+# ---------------------------------------------------------------- 参数定义
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="brflow",
+                                description="Better Rag flow（BR flow）P0 离线骨架")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("init", help="初始化新库（显式创建；已有库请勿重复 init）")
+    sp.add_argument("--identities", type=Path, default=None, help="身份种子文件（复制到配置位置）")
+    sp.add_argument("--isolate-corrupted", action="store_true",
+                    help="已存在文件损坏/未初始化时，移入隔离名后重建（默认直接失败）")
+
+    sp = sub.add_parser("db")
+    dbs = sp.add_subparsers(dest="dbcmd", required=True)
+    dbs.add_parser("upgrade", help="显式执行待定 schema 迁移（普通命令不自动升级）")
+
+    sp = sub.add_parser("import-docs", help="注册解析载荷（一 JSON 一文档，资产复制入 assets_dir）")
+    sp.add_argument("json", type=Path, nargs="+")
+    sp.add_argument("--as-user", required=True)
+
+    sp = sub.add_parser("task")
+    ts = sp.add_subparsers(dest="taskcmd", required=True)
+    sp = ts.add_parser("create", help="创建构建任务")
+    sp.add_argument("--document", nargs="+", required=True, help="文档 ID（import-docs 输出）")
+    sp.add_argument("--as-user", required=True)
+    sp = ts.add_parser("list", help="任务清单")
+    sp.add_argument("--as-user", required=True)
+    sp.add_argument("--format", choices=("text", "json"), default="text")
+    sp = ts.add_parser("show", help="任务详情（含检查点与范围对象状态）")
+    sp.add_argument("task_id")
+    sp.add_argument("--as-user", required=True)
+    sp = ts.add_parser("run", help="运行任务（new 领取；failed/processing 接管续跑）")
+    sp.add_argument("task_id")
+    sp.add_argument("--as-user", required=True)
+    sp = ts.add_parser("resume", help="续跑 failed/processing 任务（按检查点续，run 同入口）")
+    sp.add_argument("task_id")
+    sp.add_argument("--as-user", required=True)
+
+    sp = sub.add_parser("review")
+    rs = sp.add_subparsers(dest="reviewcmd", required=True)
+    sp = rs.add_parser("list", help="待确认项 + 证据明细")
+    sp.add_argument("--task", default=None)
+    sp.add_argument("--as-user", required=True)
+    sp.add_argument("--format", choices=("text", "json"), default="text")
+    sp = rs.add_parser("show", help="单条发现详情")
+    sp.add_argument("finding_id")
+    sp.add_argument("--as-user", required=True)
+    sp = rs.add_parser("approve", help="批准对象版本（绑定 id+version+hash，幂等）")
+    sp.add_argument("object_id")
+    sp.add_argument("--version", type=int, required=True)
+    sp.add_argument("--note", default="")
+    sp.add_argument("--as-user", required=True)
+    sp = rs.add_parser("reject", help="驳回对象版本")
+    sp.add_argument("object_id")
+    sp.add_argument("--version", type=int, required=True)
+    sp.add_argument("--reason", required=True)
+    sp.add_argument("--as-user", required=True)
+    sp = rs.add_parser("resolve", help="消解发现（resolve ≠ 批准，不触发任务状态重算）")
+    sp.add_argument("finding_id")
+    sp.add_argument("--decision", required=True,
+                    choices=("keep_both", "reject_draft", "escalate"))
+    sp.add_argument("--note", default="")
+    sp.add_argument("--as-user", required=True)
+
+    sp = sub.add_parser("draft", help="对象内容修订")
+    ds = sp.add_subparsers(dest="draftcmd", required=True)
+    sp = ds.add_parser("edit", help="全维度修订，统一生成新草稿版本（待审核）")
+    sp.add_argument("object_id")
+    sp.add_argument("--base-version", type=int, required=True)
+    sp.add_argument("--set-title", default=None)
+    sp.add_argument("--set-body-file", type=Path, default=None)
+    sp.add_argument("--set-image-refs", nargs="*", default=None,
+                    help="替换配图（资产 ID 列表）")
+    sp.add_argument("--set-applicability-file", type=Path, default=None, help="适用条件（JSON）")
+    sp.add_argument("--set-sources-file", type=Path, default=None, help="来源引用（JSON 数组）")
+    sp.add_argument("--reason", required=True)
+    sp.add_argument("--as-user", required=True)
+
+    sp = sub.add_parser("flow", help="流程关系修订")
+    fs = sp.add_subparsers(dest="flowcmd", required=True)
+    sp = fs.add_parser("revise", help="生成新流程版本并重写该版本步骤关系（任务回待审核）")
+    sp.add_argument("flow_id")
+    sp.add_argument("--base-version", type=int, required=True)
+    sp.add_argument("--relations-file", type=Path, required=True,
+                    help="关系文件（JSON 数组：step_object_id/step_version/position/conditions）")
+    sp.add_argument("--reason", required=True)
+    sp.add_argument("--as-user", required=True)
+
+    sp = sub.add_parser("export")
+    es = sp.add_subparsers(dest="exportcmd", required=True)
+    sp = es.add_parser("report", help="审核报告（HTML/MD/JSON，不推进任务状态）")
+    sp.add_argument("task_id")
+    sp.add_argument("--format", choices=("html", "md", "json"), default="html")
+    sp.add_argument("--as-user", required=True)
+    sp = es.add_parser("package", help="知识对象包 + 快照（幂等规则见 spec §9.2）")
+    sp.add_argument("task_id")
+    sp.add_argument("--as-user", required=True)
+
+    sp = sub.add_parser("query")
+    qs = sp.add_subparsers(dest="querycmd", required=True)
+    sp = qs.add_parser("flow", help="全流程有序展开 + 缺项检查")
+    sp.add_argument("flow_id")
+    sp.add_argument("--version", type=int, default=None)
+    sp.add_argument("--mode", choices=("preview", "formal"), default="preview")
+    sp.add_argument("--format", choices=("text", "json"), default="text")
+    sp.add_argument("--as-user", required=True)
+    sp = qs.add_parser("step", help="单步 + 配图 + 前置条件（不无条件展开全流程）")
+    sp.add_argument("step_id")
+    sp.add_argument("--version", type=int, default=None)
+    sp.add_argument("--in-flow", default=None)
+    sp.add_argument("--flow-version", type=int, default=None)
+    sp.add_argument("--mode", choices=("preview", "formal"), default="preview")
+    sp.add_argument("--format", choices=("text", "json"), default="text")
+    sp.add_argument("--as-user", required=True)
+
+    sp = sub.add_parser("audit")
+    as_ = sp.add_subparsers(dest="auditcmd", required=True)
+    as_.add_parser("verify", help="审计事件哈希链校验")
+
+    sub.add_parser("publish", help="P2+ 预留（P0 不实现发布能力）")
+    return p
+
+
+# ---------------------------------------------------------------- 分发
+
+def _dispatch(args) -> int:
+    if args.cmd == "publish":
+        print("publish 为 P2+ 预留命令：P0 不接入发布通道（发布能力属 P2+）。"
+              "当前导出物为离线对象包，发布需另行批准。")
+        return 2
+    settings = load_settings()
+    if args.cmd == "init":
+        return init_store(settings, identities=args.identities,
+                          isolate_corrupted=args.isolate_corrupted)
+    if args.cmd == "db":
+        return upgrade_store(settings)
+
+    store, registry = open_store(settings)
+    if args.cmd == "audit":
+        return _audit_verify(store)
+    actor = registry.actor(args.as_user)  # 未知身份 → UnknownIdentityError → 退出码 1
+    handler = _HANDLERS[args.cmd]
+    return handler(args, settings, store, actor)
+
+
+def _audit_verify(store) -> int:
+    problems = AuditVerifier.verify(store.engine)
+    if problems:
+        print("审计链校验发现问题：", file=sys.stderr)
+        for p in problems:
+            print(f"  - {p}", file=sys.stderr)
+        return 1
+    print("审计链完整（prev_hash 链接与逐条 hash 重算全部通过）")
+    return 0
+
+
+# ---------------------------------------------------------------- 各命令
+
+def _cmd_import_docs(args, settings, store, actor) -> int:
+    for path in args.json:
+        doc_id = register_document(store, settings, path)
+        print(f"doc_id={doc_id}")
+    return 0
+
+
+def _cmd_task(args, settings, store, actor) -> int:
+    if args.taskcmd == "create":
+        for doc_id in args.document:
+            if store.get_document(doc_id) is None:
+                raise BrflowError(f"文档不存在：{doc_id}（请先 brflow import-docs）")
+        task_id = ids.new_task_id()
+        store.create_task(BuildTask(task_id=task_id, status=TaskStatus.NEW,
+                                    created_by=actor.user_id,
+                                    document_ids=list(args.document)))
+        print(f"task_id={task_id}")
+        return 0
+    if args.taskcmd == "list":
+        return _task_list(args, store, actor)
+    if args.taskcmd == "show":
+        return _task_show(args, store, actor)
+    # run / resume 同一入口：runner 按状态领取（new）或接管（failed/processing）续跑
+    task = run_task(store, store.engine, args.task_id, actor)
+    n_objects = len(task.scope.get("object_versions", {}))
+    print(f"任务完成：task_id={task.task_id} 状态={task.status.value} 对象数={n_objects}")
+    return 0
+
+
+def _task_list(args, store, actor) -> int:
+    tasks = store.list_tasks()
+    if args.format == "json":
+        _print_json({"tasks": [{"task_id": t.task_id, "status": t.status.value,
+                                "generation": t.generation,
+                                "documents": t.document_ids,
+                                "created_by": t.created_by} for t in tasks]})
+        return 0
+    if not tasks:
+        print("暂无任务")
+    for t in tasks:
+        print(f"{t.task_id}\t{t.status.value}\tgeneration={t.generation}"
+              f"\tdocs={len(t.document_ids)}\tcreated_by={t.created_by}")
+    return 0
+
+
+def _task_show(args, store, actor) -> int:
+    t = store.get_task(args.task_id)
+    if t is None:
+        raise BrflowError(f"任务不存在：{args.task_id}")
+    lines = [f"task_id={t.task_id}", f"status={t.status.value}",
+             f"generation={t.generation}",
+             f"documents={','.join(t.document_ids) or '—'}",
+             f"checkpoint_stage={t.checkpoint.stage if t.checkpoint else '—'}"]
+    scope = t.scope.get("object_versions", {})
+    lines.append(f"对象数={len(scope)}")
+    for oid, ver in sorted(scope.items()):
+        obj = store.get_object(oid, ver)
+        if obj is None or not can_see(actor, obj.access_labels):
+            lines.append("  - 无权限（已过滤）")  # 默认拒绝：不泄漏 ID/标题/版本
+            continue
+        lines.append(f"  - {oid} v{ver} {obj.review_state.value} {obj.title}")
+    print("\n".join(lines))
+    return 0
+
+
+def _cmd_review(args, settings, store, actor) -> int:
+    if args.reviewcmd == "list":
+        return _review_list(args, store, actor)
+    if args.reviewcmd == "show":
+        require_role(actor, Role.VIEWER, Role.REVIEWER, Role.ADMIN)
+        f = store.get_finding(args.finding_id)
+        if f is None:
+            raise BrflowError(f"发现不存在：{args.finding_id}")
+        _print_json({"finding_id": f.finding_id, "task_id": f.task_id,
+                     "kind": f.kind.value, "severity": f.severity.value,
+                     "subject_type": f.subject_type, "subject_id": f.subject_id,
+                     "subject_version": f.subject_version, "evidence": f.evidence,
+                     "resolution": f.resolution.value})
+        return 0
+    if args.reviewcmd == "approve":
+        record = approve(store, store.engine, actor, args.object_id, args.version,
+                         note=args.note)
+        print(f"已批准：{args.object_id} v{args.version}（review_id={record.review_id}，"
+              "绑定 content_hash，重复批准幂等）")
+        return 0
+    if args.reviewcmd == "reject":
+        record = reject(store, store.engine, actor, args.object_id, args.version,
+                        args.reason)
+        print(f"已驳回：{args.object_id} v{args.version}（review_id={record.review_id}）")
+        return 0
+    # resolve
+    resolution = FindingResolution(args.decision)
+    resolve(store, store.engine, actor, args.finding_id, resolution, note=args.note)
+    print(f"已消解发现：{args.finding_id} → {resolution.value}"
+          "（resolve 不是批准，不触发任务状态重算）")
+    return 0
+
+
+def _review_list(args, store, actor) -> int:
+    # 先查角色后查数据（同 T14 报告纪律）；对象按 can_see 过滤，不可见只留占位
+    require_role(actor, Role.VIEWER, Role.REVIEWER, Role.ADMIN)
+    if args.task is not None:
+        t = store.get_task(args.task)
+        if t is None:
+            raise BrflowError(f"任务不存在：{args.task}")
+        tasks = [t]
+    else:
+        tasks = store.list_tasks()
+    findings, objects = [], []
+    for t in tasks:
+        for f in store.findings_for_task(t.task_id):
+            findings.append({"finding_id": f.finding_id, "task_id": t.task_id,
+                             "kind": f.kind.value, "severity": f.severity.value,
+                             "subject_type": f.subject_type, "subject_id": f.subject_id,
+                             "resolution": f.resolution.value})
+        for oid, ver in sorted(t.scope.get("object_versions", {}).items()):
+            obj = store.get_object(oid, ver)
+            if obj is None or not can_see(actor, obj.access_labels):
+                objects.append({"object_id": None, "note": "无权限（已过滤）",
+                                "task_id": t.task_id})
+                continue
+            objects.append({"object_id": oid, "version": ver, "title": obj.title,
+                            "review_state": obj.review_state.value,
+                            "task_id": t.task_id})
+    if args.format == "json":
+        _print_json({"findings": findings, "objects": objects})
+        return 0
+    print(f"发现（{len(findings)} 条）：")
+    for f in findings:
+        print(f"  - {f['finding_id']} [{f['severity']}/{f['kind']}] "
+              f"{f['subject_type']}:{f['subject_id']} 状态={f['resolution']}")
+    print(f"对象（{len(objects)} 个）：")
+    for o in objects:
+        if o.get("object_id") is None:
+            print(f"  - {o['note']}")
+        else:
+            print(f"  - {o['object_id']} v{o['version']} {o['review_state']} {o['title']}")
+    return 0
+
+
+def _cmd_draft(args, settings, store, actor) -> int:
+    changes: dict = {}
+    if args.set_title is not None:
+        changes["title"] = args.set_title
+    if args.set_body_file is not None:
+        changes["body"] = _read_text(args.set_body_file)
+    if args.set_image_refs is not None:
+        changes["image_refs"] = list(args.set_image_refs)
+    if args.set_applicability_file is not None:
+        changes["applicability"] = _read_json(args.set_applicability_file)
+    if args.set_sources_file is not None:
+        changes["sources"] = _read_json(args.set_sources_file)
+    if not changes:
+        raise BrflowError("draft edit 需要至少一个 --set-* 修订项")
+    v = edit_draft(store, store.engine, actor, args.object_id, args.base_version,
+                   reason=args.reason, **changes)
+    print(f"已生成修订版本：object_id={v.object_id} version={v.version}"
+          f"（{v.review_state.value}，历史批准保留但不授权新内容）")
+    return 0
+
+
+def _cmd_flow(args, settings, store, actor) -> int:
+    steps = _read_relations(args.relations_file)
+    v = revise_flow(store, store.engine, actor, args.flow_id, args.base_version,
+                    steps, reason=args.reason)
+    print(f"已生成流程修订：flow_id={v.object_id} flow_version={v.version}"
+          f"（{v.review_state.value}，任务回待审核）")
+    return 0
+
+
+def _cmd_export(args, settings, store, actor) -> int:
+    if args.exportcmd == "report":
+        path = export_report(store, store.engine, settings, actor, args.task_id,
+                             fmt=args.format)
+        print(f"已生成报告：{path}（SIMULATED，不推进任务状态）")
+        return 0
+    result = export_package(store, store.engine, settings, actor, args.task_id)
+    manifest = _read_json(Path(result["dir"]) / "manifest.json")
+    print(f"快照：{result['snapshot_id']}")
+    print(f"目录：{result['dir']}")
+    print(f"复用：{'是' if result['reused'] else '否'}")
+    # 发布边界（AGENTS.md §6）：发布前展示目标 dataset 与对象版本清单；
+    # P0 未接入发布通道，目标为 SIMULATED 声明，真实发布需另行批准。
+    print("目标 dataset：SIMULATED（P0 未接入发布通道，本次仅导出离线对象包；发布属 P2+）")
+    objects = manifest.get("objects", [])
+    print(f"对象版本清单（{len(objects)} 个）：")
+    for o in objects:
+        print(f"  - {o['object_id']} v{o['version']} hash={o['content_hash'][:12]}…")
+    return 0
+
+
+def _cmd_query(args, settings, store, actor) -> int:
+    if args.querycmd == "flow":
+        result = query_flow(store, actor, args.flow_id, version=args.version,
+                            mode=args.mode)
+    else:
+        result = query_step(store, actor, args.step_id, version=args.version,
+                            in_flow=args.in_flow, flow_version=args.flow_version,
+                            mode=args.mode)
+    if args.format == "json":
+        _print_json(result)
+        return 0
+    print(_render_query(result))
+    return 0
+
+
+def _render_query(result: dict) -> str:
+    if result.get("results") == [] and "reason" in result:  # formal 短路
+        return f"模式：{result['mode']}\n结果：空集\n原因：{result['reason']}"
+    lines: list[str] = []
+    if "flow" in result:  # flow 展开
+        flow = result["flow"]
+        lines += [f"模式：{result['mode']}",
+                  f"流程：{flow['object_id']} v{flow['version']} {flow['title']}"]
+        for key, payload in result["objects"].items():
+            lines.append(f"  - {key} {payload['title']}（{payload['otype']}）"
+                         f"配图 {len(payload['images'])} 张")
+        for entry in result["order"]:
+            if entry.get("placeholder"):
+                lines.append(f"  - {entry['note']}")
+        lines.append(f"完整：{'是' if result['complete'] else '否'}")
+        for m in result.get("missing", []):
+            if m.get("step_object_id") is None:
+                lines.append("  缺项：存在无权限步骤（已过滤，不泄漏）")
+            else:
+                lines.append(f"  缺项：步骤 {m['step_object_id']} v{m.get('version')} "
+                             f"（{m['reason']}）")
+    else:  # 单步
+        obj = result["object"]
+        lines += [f"模式：{result['mode']}",
+                  f"对象：{obj['object_id']} v{obj['version']} {obj['title']}"
+                  f"（{obj['otype']}）",
+                  f"正文：{obj['body']}"]
+        for a in obj["images"]:
+            lines.append(f"  配图：{a['asset_id']}（{a['origin']}）")
+        if obj.get("images_note"):
+            lines.append(f"  {obj['images_note']}")
+        for ref in result.get("in_flow") or []:
+            lines.append(f"  前置：流程 {ref['flow_id']} v{ref['flow_version']} "
+                         f"位置 {ref['position']} 条件 {ref['conditions']}")
+        for rf in result.get("related_flows", []):
+            lines.append(f"  相关流程：{rf['flow_id']} v{rf['flow_version']} "
+                         f"位置 {rf['position']}")
+    if result.get("note"):
+        lines.append(result["note"])
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- 输入/输出小工具
+
+def _print_json(obj) -> None:
+    print(json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise BrflowError(f"文件无法读取：{path}（{exc}）") from exc
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(_read_text(path))
+    except json.JSONDecodeError as exc:
+        raise BrflowError(f"JSON 文件无法解析：{path}（{exc}）") from exc
+
+
+def _read_relations(path: Path) -> list[dict]:
+    """关系文件 → 修订条目（flow_object_id/flow_version 由修订服务以新版本补全）。"""
+    data = _read_json(path)
+    if not isinstance(data, list) or not data:
+        raise BrflowError(f"关系文件应为非空 JSON 数组：{path}")
+    entries = []
+    for e in data:
+        if (not isinstance(e, dict) or "step_object_id" not in e
+                or "step_version" not in e or "position" not in e):
+            raise BrflowError(
+                f"关系文件条目缺少 step_object_id/step_version/position：{path}")
+        entries.append({"step_object_id": str(e["step_object_id"]),
+                        "step_version": int(e["step_version"]),
+                        "position": int(e["position"]),
+                        "conditions": e.get("conditions", {})})
+    return entries
+
+
+_HANDLERS = {
+    "import-docs": _cmd_import_docs,
+    "task": _cmd_task,
+    "review": _cmd_review,
+    "draft": _cmd_draft,
+    "flow": _cmd_flow,
+    "export": _cmd_export,
+    "query": _cmd_query,
+}
