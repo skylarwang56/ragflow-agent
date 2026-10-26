@@ -203,9 +203,11 @@ class Store:
 
     def list_adapter_calls(self, task_id: str) -> list[AdapterCall]:
         with self.engine.connect() as conn:
+            # 同秒记录需按插入序稳定返回：utc_now_iso 为秒级精度，call_id 是随机 hex
+            # 不能充当插入序依据；rowid（自增）保证同秒先插入者排前（T8 用例依赖 rows[0]）。
             rows = conn.execute(adapter_calls.select().where(
                 adapter_calls.c.task_id == task_id).order_by(
-                adapter_calls.c.created_at, adapter_calls.c.id)).mappings().all()
+                adapter_calls.c.created_at, text("rowid"))).mappings().all()
         return [AdapterCall(call_id=r["id"], task_id=r["task_id"], stage=r["stage"],
                             checkpoint_item_key=r["checkpoint_item_key"],
                             adapter=r["adapter"], adapter_version=r["adapter_version"],
