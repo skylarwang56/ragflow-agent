@@ -15,6 +15,7 @@ def new_doc_id() -> str: return _id("doc")
 def new_und_id() -> str: return _id("und")
 def new_call_id() -> str: return _id("cal")
 def new_event_id() -> str: return _id("evt", 12)
+def new_run_id() -> str: return _id("run", 12)  # sdk_http 契约：run_<12hex>，每次调用新生成
 
 
 def new_token() -> str:

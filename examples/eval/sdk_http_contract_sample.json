@@ -1,0 +1,54 @@
+{
+  "simulated": true,
+  "kind": "sdk_http_contract_sample",
+  "protocol": "POST /{agent_id}/invoke",
+  "doc": "src/brflow/contracts/sdk_http.md",
+  "note": "本地契约样例（虚构演示，不携带真实业务资料）：请求/响应对。content 为 JSON 字符串；run_id 每次调用新生成，样例中以 run_id_pattern 表达。message 为固定测试指令，非自然语言理解。错误状态码为测试支架示意映射，非中台契约。本文件由 tests/contract/test_contract_handler.py::test_contract_sample_matches_live_handler 对活代码自校验。",
+  "pairs": [
+    {
+      "name": "formal_invoke_empty_until_published",
+      "request": {
+        "headers": {
+          "Authorization": "Bearer <由网关受信校验>",
+          "x-user-id": "bob",
+          "x-language": "zh-CN"
+        },
+        "body": {
+          "message": "查询 S2 步骤（固定测试指令，非自然语言理解）",
+          "thread_id": "th-case-k-1",
+          "user_id": "bob"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "type": "ai",
+          "content": "{\"complete\": false, \"formal\": true, \"note\": \"P0 契约说明：formal 通道仅返回已发布内容；当前无发布通道（发布属 P2+）。预览检索请使用本地 CLI：brflow query --mode preview。\", \"reason\": \"P0 无发布能力：formal 模式只返回已发布内容，当前为空集\", \"results\": []}",
+          "run_id_pattern": "run_[0-9a-f]{12}"
+        }
+      }
+    },
+    {
+      "name": "identity_mismatch_rejected",
+      "request": {
+        "headers": {
+          "Authorization": "Bearer <由网关受信校验>",
+          "x-user-id": "bob",
+          "x-language": "zh-CN"
+        },
+        "body": {
+          "message": "查询 S2 步骤（固定测试指令，非自然语言理解）",
+          "thread_id": "th-case-k-2",
+          "user_id": "alice"
+        }
+      },
+      "response": {
+        "status": 403,
+        "body": {
+          "type": "error",
+          "content_contains": "身份不匹配"
+        }
+      }
+    }
+  ]
+}
