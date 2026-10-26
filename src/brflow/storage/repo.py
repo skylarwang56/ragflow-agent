@@ -7,6 +7,7 @@
 from sqlalchemy import bindparam, text
 from sqlalchemy.engine import Engine
 
+from ..errors import StateTransitionError
 from ..models.assets import Asset, VisionUnderstanding
 from ..models.documents import ImportedDocument
 from ..models.objects import ObjectVersion
@@ -29,23 +30,34 @@ class Store:
     # ---- objects ----
     def insert_object(self, obj: ObjectVersion, content_hash: str) -> None:
         with self.engine.begin() as conn:
-            exists = conn.execute(text("SELECT current_version FROM knowledge_objects WHERE id=:i"),
-                                  {"i": obj.object_id}).scalar()
-            if exists is None:
-                conn.execute(knowledge_objects.insert().values(
-                    id=obj.object_id, otype=obj.otype.value, current_version=obj.version))
-            else:
-                conn.execute(text(
-                    "UPDATE knowledge_objects SET current_version=MAX(current_version,:v) WHERE id=:i"),
-                    {"v": obj.version, "i": obj.object_id})
-            conn.execute(object_versions.insert().values(
-                object_id=obj.object_id, version=obj.version, otype=obj.otype.value,
-                title=obj.title, body=obj.body, image_refs=obj.image_refs,
-                applicability=obj.applicability,
-                source_refs=[s.model_dump() for s in obj.source_refs],
-                access_labels=obj.access_labels, content_hash=content_hash,
-                review_state=obj.review_state.value, revision_of=obj.revision_of,
-                created_in_task=obj.created_in_task, created_at=utc_now_iso()))
+            self.insert_object_in_conn(conn, obj, content_hash)
+
+    def insert_object_in_conn(self, conn, obj: ObjectVersion, content_hash: str) -> None:
+        """在调用方事务的 conn 上落知识对象 + 首版本（Task 11 checks 阶段同事务纪律）。"""
+        exists = conn.execute(text("SELECT current_version FROM knowledge_objects WHERE id=:i"),
+                              {"i": obj.object_id}).scalar()
+        if exists is None:
+            conn.execute(knowledge_objects.insert().values(
+                id=obj.object_id, otype=obj.otype.value, current_version=obj.version))
+        else:
+            conn.execute(text(
+                "UPDATE knowledge_objects SET current_version=MAX(current_version,:v) WHERE id=:i"),
+                {"v": obj.version, "i": obj.object_id})
+        conn.execute(object_versions.insert().values(
+            object_id=obj.object_id, version=obj.version, otype=obj.otype.value,
+            title=obj.title, body=obj.body, image_refs=obj.image_refs,
+            applicability=obj.applicability,
+            source_refs=[s.model_dump() for s in obj.source_refs],
+            access_labels=obj.access_labels, content_hash=content_hash,
+            review_state=obj.review_state.value, revision_of=obj.revision_of,
+            created_in_task=obj.created_in_task, created_at=utc_now_iso()))
+
+    def update_object_hash_in_conn(self, conn, object_id: str, version: int,
+                                   content_hash: str) -> None:
+        """流程对象补入 relation_snapshot 后在同一事务内重定 content_hash。"""
+        conn.execute(text(
+            "UPDATE object_versions SET content_hash=:h WHERE object_id=:o AND version=:v"),
+            {"h": content_hash, "o": object_id, "v": version})
 
     def get_object(self, object_id: str, version: int) -> ObjectVersion | None:
         with self.engine.connect() as conn:
@@ -85,6 +97,22 @@ class Store:
                 "UPDATE object_versions SET review_state=:s WHERE object_id=:o AND version=:v"),
                 {"s": state.value, "o": object_id, "v": version})
 
+    def promote_drafts_to_pending_review(self, entries: dict[str, int]) -> int:
+        """范围内 draft → pending_review；单事务、幂等（仅 draft 行受影响，
+        needs_context/rejected 等状态保留）。返回实际推进行数。"""
+        if not entries:
+            return 0
+        with self.engine.begin() as conn:
+            promoted = 0
+            for oid, ver in entries.items():
+                stmt = object_versions.update().where(
+                    object_versions.c.object_id == oid,
+                    object_versions.c.version == ver,
+                    object_versions.c.review_state == "draft",
+                ).values(review_state="pending_review")
+                promoted += conn.execute(stmt).rowcount
+            return promoted
+
     @staticmethod
     def _to_object(row) -> ObjectVersion:
         from ..models.objects import SourceRef
@@ -101,13 +129,18 @@ class Store:
     def replace_flow_relations(self, flow_id: str, flow_version: int,
                                steps: list[FlowStepRef]) -> None:
         with self.engine.begin() as conn:
-            conn.execute(text("DELETE FROM flow_steps WHERE flow_object_id=:f AND flow_version=:v"),
-                         {"f": flow_id, "v": flow_version})
-            for s in steps:
-                conn.execute(flow_steps.insert().values(
-                    flow_object_id=s.flow_object_id, flow_version=s.flow_version,
-                    step_object_id=s.step_object_id, step_version=s.step_version,
-                    position=s.position, conditions=s.conditions))
+            self.replace_flow_relations_in_conn(conn, flow_id, flow_version, steps)
+
+    def replace_flow_relations_in_conn(self, conn, flow_id: str, flow_version: int,
+                                       steps: list[FlowStepRef]) -> None:
+        """在调用方事务的 conn 上重写流程步骤关系（Task 11 checks 阶段同事务纪律）。"""
+        conn.execute(text("DELETE FROM flow_steps WHERE flow_object_id=:f AND flow_version=:v"),
+                     {"f": flow_id, "v": flow_version})
+        for s in steps:
+            conn.execute(flow_steps.insert().values(
+                flow_object_id=s.flow_object_id, flow_version=s.flow_version,
+                step_object_id=s.step_object_id, step_version=s.step_version,
+                position=s.position, conditions=s.conditions))
 
     @staticmethod
     def _to_flow_step(row) -> FlowStepRef:
@@ -151,6 +184,17 @@ class Store:
                      origin=AssetOrigin(row["origin"]), source_ref=row["source_ref"],
                      access_labels=row["access_labels"]) if row else None
 
+    def list_assets(self) -> list[Asset]:
+        """全部已注册资产（Task 11 引用校验据其派生真实资产引用集）。"""
+        from ..models.enums import AssetOrigin
+
+        with self.engine.connect() as conn:
+            rows = conn.execute(assets.select().order_by(assets.c.id)).mappings().all()
+        return [Asset(asset_id=r["id"], kind=r["kind"], rel_path=r["rel_path"],
+                      sha256=r["sha256"], byte_size=r["byte_size"],
+                      origin=AssetOrigin(r["origin"]), source_ref=r["source_ref"],
+                      access_labels=r["access_labels"]) for r in rows]
+
     def asset_hash_map(self, asset_ids: list[str]) -> dict[str, str]:
         if not asset_ids:
             return {}
@@ -190,6 +234,43 @@ class Store:
                 conflict_detected=u.conflict_detected, adapter=u.adapter,
                 adapter_version=u.adapter_version, created_at=utc_now_iso()))
 
+    def understandings_for_task(self, task_id: str) -> list[VisionUnderstanding]:
+        """任务全部理解记录（resume 时恢复已完成 vision 项的结果）。"""
+        with self.engine.connect() as conn:
+            # 同秒多条按插入序稳定返回（同 list_adapter_calls 的 rowid 约定）
+            rows = conn.execute(vision_understandings.select().where(
+                vision_understandings.c.task_id == task_id).order_by(
+                vision_understandings.c.created_at, text("rowid"))).mappings().all()
+        return [VisionUnderstanding(und_id=r["id"], asset_id=r["asset_id"],
+                                    task_id=r["task_id"], source_locator=r["source_locator"],
+                                    context_ref=r["context_ref"], description=r["description"],
+                                    ocr_text=r["ocr_text"], conflict_detected=r["conflict_detected"],
+                                    adapter=r["adapter"], adapter_version=r["adapter_version"])
+                for r in rows]
+
+    def commit_vision_item(self, task_id: str, token: str, u: VisionUnderstanding,
+                           checkpoint: dict) -> None:
+        """单事务：understanding 行 + run_token 条件写 checkpoint。
+
+        任一环节失败（含执行者被接管）整体回滚——保证"理解记录存在 ⇔ 检查点已标
+        done"，resume 不会对同一图片重复产出理解记录（AGENTS.md §5 重复执行保护）。
+        """
+        with self.engine.begin() as conn:
+            conn.execute(vision_understandings.insert().values(
+                id=u.und_id, asset_id=u.asset_id, task_id=u.task_id,
+                source_locator=u.source_locator, context_ref=u.context_ref,
+                description=u.description, ocr_text=u.ocr_text,
+                conflict_detected=u.conflict_detected, adapter=u.adapter,
+                adapter_version=u.adapter_version, created_at=utc_now_iso()))
+            stmt = build_tasks.update().where(
+                build_tasks.c.id == task_id,
+                build_tasks.c.run_token == token,
+                build_tasks.c.status == "processing",
+            ).values(checkpoint=checkpoint, updated_at=utc_now_iso())
+            if conn.execute(stmt).rowcount != 1:
+                # 必须在事务内抛出以触发回滚（含已插入的 understanding 行）
+                raise StateTransitionError("执行者已失效（任务被接管），understanding 写入已回滚")
+
     def insert_adapter_call(self, c: AdapterCall) -> None:
         with self.engine.begin() as conn:
             conn.execute(adapter_calls.insert().values(
@@ -225,6 +306,7 @@ class Store:
                 id=t.task_id, status=t.status.value, run_token=t.run_token,
                 generation=t.generation,
                 checkpoint=t.checkpoint.model_dump() if t.checkpoint else None,
+                stage_results=t.stage_results,
                 input_fingerprint=t.input_fingerprint, config_snapshot=t.config_snapshot,
                 document_ids=t.document_ids, scope=t.scope, created_by=t.created_by,
                 created_at=utc_now_iso(), updated_at=utc_now_iso()))
@@ -243,9 +325,17 @@ class Store:
         return BuildTask(
             task_id=row["id"], status=row["status"], run_token=row["run_token"],
             generation=row["generation"], checkpoint=checkpoint,
+            stage_results=row["stage_results"] or {},
             input_fingerprint=row["input_fingerprint"],
             config_snapshot=row["config_snapshot"], document_ids=row["document_ids"],
             scope=row["scope"], created_by=row["created_by"])
+
+    def stage_result(self, task_id: str, key: str) -> dict | None:
+        """读取阶段结果（键=checkpoint item key）；无任务或无该键 → None。"""
+        t = self.get_task(task_id)
+        if t is None:
+            return None
+        return t.stage_results.get(key)
 
     def update_task(self, t: BuildTask) -> None:
         with self.engine.begin() as conn:
@@ -253,8 +343,25 @@ class Store:
                 build_tasks.c.id == t.task_id).values(
                 status=t.status.value, run_token=t.run_token, generation=t.generation,
                 checkpoint=t.checkpoint.model_dump() if t.checkpoint else None,
+                stage_results=t.stage_results,
                 input_fingerprint=t.input_fingerprint, config_snapshot=t.config_snapshot,
                 document_ids=t.document_ids, scope=t.scope, updated_at=utc_now_iso()))
+
+    def update_task_in_conn(self, conn, task_id: str, token: str, expected_status: str,
+                            patch: dict) -> None:
+        """在调用方事务内按 run_token 条件更新任务（Task 11 checks 阶段：
+        业务写入与 checkpoint/scope 推进同事务提交）。
+
+        未命中（状态漂移/执行者被接管）→ 在调用方事务内抛 StateTransitionError，
+        触发整体回滚——业务行、finding 行、审计事件均不落库。
+        """
+        stmt = build_tasks.update().where(
+            build_tasks.c.id == task_id,
+            build_tasks.c.run_token == token,
+            build_tasks.c.status == expected_status,
+        ).values(**patch, updated_at=utc_now_iso())
+        if conn.execute(stmt).rowcount != 1:
+            raise StateTransitionError("执行者已失效（任务被接管），本次事务全部回滚")
 
     def try_acquire_task(self, task_id: str, from_statuses: set[str],
                          expect_token: str | None) -> tuple[BuildTask, str] | None:
@@ -327,12 +434,17 @@ class Store:
     # ---- findings ----
     def insert_finding(self, f: Finding) -> str:
         with self.engine.begin() as conn:
-            conn.execute(findings.insert().values(
-                id=f.finding_id, task_id=f.task_id, kind=f.kind.value,
-                severity=f.severity.value, subject_type=f.subject_type,
-                subject_id=f.subject_id, subject_version=f.subject_version,
-                evidence=f.evidence, resolution=f.resolution.value,
-                created_at=utc_now_iso()))
+            self.insert_finding_in_conn(conn, f)
+        return f.finding_id
+
+    def insert_finding_in_conn(self, conn, f: Finding) -> str:
+        """在调用方事务的 conn 上落 finding（Task 11 checks 阶段同事务纪律）。"""
+        conn.execute(findings.insert().values(
+            id=f.finding_id, task_id=f.task_id, kind=f.kind.value,
+            severity=f.severity.value, subject_type=f.subject_type,
+            subject_id=f.subject_id, subject_version=f.subject_version,
+            evidence=f.evidence, resolution=f.resolution.value,
+            created_at=utc_now_iso()))
         return f.finding_id
 
     def findings_for_task(self, task_id: str) -> list[Finding]:

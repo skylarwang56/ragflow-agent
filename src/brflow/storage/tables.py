@@ -81,6 +81,9 @@ build_tasks = Table(
     Column("run_token", String, nullable=True),
     Column("generation", Integer, nullable=False, default=0),
     Column("checkpoint", JSON, nullable=True),
+    # 阶段结果旁路存储（Task 11）：与 checkpoint 条件写同事务落库，
+    # 供 resume 跳过已完成项后仍能取到解析载荷/草案等完整结果。
+    Column("stage_results", JSON, nullable=False, default=dict),
     Column("input_fingerprint", String, nullable=False, default=""),
     Column("config_snapshot", JSON, nullable=False, default=dict),
     Column("document_ids", JSON, nullable=False, default=list),

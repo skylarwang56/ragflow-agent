@@ -23,6 +23,8 @@ class BuildTask(BaseModel):
     run_token: str | None = None
     generation: int = 0
     checkpoint: Checkpoint | None = None
+    # 阶段结果（键=checkpoint item key）：与 checkpoint 同事务写入，resume 取用
+    stage_results: dict = {}
     input_fingerprint: str = ""
     config_snapshot: dict = {}
     document_ids: list[str] = []
