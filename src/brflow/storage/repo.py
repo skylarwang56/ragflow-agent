@@ -364,8 +364,13 @@ class Store:
             raise StateTransitionError("执行者已失效（任务被接管），本次事务全部回滚")
 
     def try_acquire_task(self, task_id: str, from_statuses: set[str],
-                         expect_token: str | None) -> tuple[BuildTask, str] | None:
-        """条件 UPDATE 换发新 run_token 并 generation+1；未命中（状态漂移/旧 token）→ None。"""
+                         expect_token: str | None,
+                         to_status: str = "processing") -> tuple[BuildTask, str] | None:
+        """条件 UPDATE 换发新 run_token 并 generation+1；未命中（状态漂移/旧 token）→ None。
+
+        to_status 默认 processing（runner 领取/接管，T11 语义不变）；审核批准路径传
+        "pending_review"（同态换发 token 获得条件写凭据，随后由 transition 推进）。
+        """
         new_token = ids.new_token()
         where = "status IN :sts"
         params: dict = {"sts": sorted(from_statuses)}
@@ -376,9 +381,8 @@ class Store:
             "UPDATE build_tasks SET status=:first, run_token=:new, generation=generation+1, "
             "updated_at=:now WHERE id=:id AND " + where
         ).bindparams(bindparam("sts", expanding=True))
-        # 目标态恒为 processing（全新领取与遗留 processing 接管一致）
         params.update({"id": task_id, "new": new_token, "now": utc_now_iso(),
-                       "first": "processing"})
+                       "first": to_status})
         with self.engine.begin() as conn:
             result = conn.execute(stmt, params)
         if result.rowcount != 1:
