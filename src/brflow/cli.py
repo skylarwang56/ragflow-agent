@@ -1,27 +1,29 @@
-"""brflow CLI（计划 Task 17）：参数解析 + 依赖组装 + 中文结果打印。
+"""brflow CLI（计划 Task 17/18）：参数解析 + 依赖组装 + 中文结果打印。
 
-边界（plan Task 17 / spec §4.4）：
+边界（plan Task 17/18 / spec §4.4）：
 - 业务规则一律在 service 层；本模块只做参数解析、依赖组装（load_settings →
   open_store → actor）与中文结果打印，不做业务判断；
 - 错误统一 ``except BrflowError`` → stderr 中文 + 退出码 1；不裸 traceback；
 - 所有受控命令 ``--as-user`` 必填，未知身份默认拒绝（UnknownIdentityError → 1）；
 - ``publish`` 为 P2+ 预留：明确提示不接入发布通道，退出码 2；
-- ``migrate-db --check`` 属 Task 18（migrate_check 模块落地后在 T18 接入分发）；
-- 角色（spec §11.1）：import-docs 与 task create/run/resume 需 admin；export 已有
-  各自门禁；task/review 的 list|show 与 audit verify 本轮不扩权改造（保持现状），
-  T18 接入中台身份时统一对齐；
-- export package 输出展示目标 dataset（P0 为 SIMULATED 声明）与对象版本清单
-  （复用快照 manifest）——满足"发布前展示目标与版本"的可追溯基础。
+- 角色（spec §11.1，T18 对齐收口，方案从简：viewer 可读 / admin 可审）：
+  import-docs 与 task create/run/resume 需 admin；task/review 的 list|show 为
+  只读 → viewer 即可；audit verify 属审计 → admin；export 已有各自门禁；
+  doctor 不要求身份（身份配置损坏本身是诊断对象）；migrate-db --check 为只读
+  诊断 → viewer 即可；
+- doctor / migrate-db --check 在 open_store 之前分发：它们恰恰要在"库落后/
+  未初始化"时给出结构化结论，不能被 open_store 的守卫先拦下。
 """
 import argparse
 import json
 import sys
 from pathlib import Path
 
-from .audit.service import AuditVerifier
-from .auth.service import can_see, require_role
-from .bootstrap import init_store, open_store, upgrade_store
+from .auth.service import can_see, load_identities, require_role
+from .bootstrap import _open_validated_engine, init_store, open_store, upgrade_store
 from .config import Settings, load_settings
+from .diagnostics import audit_chain_check, doctor_report
+from .diagnostics.migrate_check import migrate_check
 from .errors import BrflowError
 from .export.package import export_package
 from .export.report import export_report
@@ -33,6 +35,7 @@ from .query.service import query_flow, query_step
 from .review.revision import edit_draft, revise_flow
 from .review.service import approve, reject, resolve
 from .storage import ids
+from .storage.schema import head_revision
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -162,7 +165,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("audit")
     as_ = sp.add_subparsers(dest="auditcmd", required=True)
-    as_.add_parser("verify", help="审计事件哈希链校验")
+    sp = as_.add_parser("verify", help="审计事件哈希链校验（admin）")
+    sp.add_argument("--as-user", required=True)
+
+    sp = sub.add_parser("migrate-db",
+                        help="迁移库检查（P0 仅 --check；结构升级用 brflow db upgrade）")
+    sp.add_argument("--check", action="store_true",
+                    help="检查库结构版本与代码 head 是否一致（SQLite 自测，不代表 MySQL 兼容）")
+    sp.add_argument("--as-user", required=True)
+
+    sub.add_parser("doctor", help="环境诊断：完整性/迁移版本/审计链/身份配置（逐项输出+总体结论）")
 
     sub.add_parser("publish", help="P2+ 预留（P0 不实现发布能力）")
     return p
@@ -181,37 +193,86 @@ def _dispatch(args) -> int:
                           isolate_corrupted=args.isolate_corrupted)
     if args.cmd == "db":
         return upgrade_store(settings)
+    if args.cmd == "doctor":
+        return _cmd_doctor(settings)
+    if args.cmd == "migrate-db":
+        return _cmd_migrate_db(args, settings)
 
     store, registry = open_store(settings)
-    if args.cmd == "audit":
-        return _audit_verify(store)
     actor = registry.actor(args.as_user)  # 未知身份 → UnknownIdentityError → 退出码 1
     _require_command_role(args, actor)
+    if args.cmd == "audit":
+        return _audit_verify(store)
     handler = _HANDLERS[args.cmd]
     return handler(args, settings, store, actor)
 
 
-# spec §11.1：admin=导入/任务/导出/审计——导入与任务生命周期（create/run/resume）
-# 为 admin 门禁；export 已有各自门禁（report=viewer+，package=reviewer+，T14/T15
-# 语义），不在此重复。read-only 的 task/review list|show 与 audit verify（无
-# --as-user）本轮不扩权改造，保持现状，T18 接入中台身份时对齐。
+# spec §11.1（T18 对齐收口，方案从简：viewer 可读 / admin 可审）：
+# - import-docs 与任务生命周期（create/run/resume）为 admin 门禁；
+# - audit verify 属审计 → admin；task/review 的 list|show 为只读 → viewer 即可；
+# - export 已有各自门禁（report=viewer+，package=reviewer+，T14/T15 语义）；
+# - doctor 不要求身份；migrate-db --check 在自身入口做 viewer+ 门禁。
 _TASK_ADMIN_CMDS = ("create", "run", "resume")
+_TASK_READ_CMDS = ("list", "show")
 
 
 def _require_command_role(args, actor) -> None:
     if args.cmd == "import-docs" or (args.cmd == "task" and args.taskcmd in _TASK_ADMIN_CMDS):
         require_role(actor, Role.ADMIN)  # 不足 → PermissionDeniedError（角色不足）→ 退出码 1
+        return
+    if args.cmd == "audit":
+        require_role(actor, Role.ADMIN)
+        return
+    if args.cmd == "task" and args.taskcmd in _TASK_READ_CMDS:
+        require_role(actor, Role.VIEWER, Role.REVIEWER, Role.ADMIN)
 
 
 def _audit_verify(store) -> int:
-    problems = AuditVerifier.verify(store.engine)
-    if problems:
+    ok, detail = audit_chain_check(store.engine)
+    if not ok:
         print("审计链校验发现问题：", file=sys.stderr)
-        for p in problems:
-            print(f"  - {p}", file=sys.stderr)
+        print(f"  - {detail}", file=sys.stderr)
         return 1
-    print("审计链完整（prev_hash 链接与逐条 hash 重算全部通过）")
+    print(f"审计链{detail}（prev_hash 链接与逐条 hash 重算全部通过）")
     return 0
+
+
+def _cmd_doctor(settings) -> int:
+    items = doctor_report(settings)
+    print("环境诊断（逐项）：")
+    for it in items:
+        mark = "通过" if it["ok"] else "失败"
+        print(f"- [{mark}] {it['item']}：{it['detail']}")
+    ok = all(it["ok"] for it in items)
+    print(f"总体：{'正常' if ok else '存在失败项（见上）'}")
+    return 0 if ok else 1
+
+
+def _cmd_migrate_db(args, settings) -> int:
+    if not args.check:
+        print("migrate-db 目前仅提供 --check；结构升级请使用 brflow db upgrade。")
+        return 2
+    # 先查身份后查数据；只读诊断 viewer 即可（spec §11.1 收口）
+    registry = load_identities(settings.identities_file)
+    require_role(registry.actor(args.as_user), Role.VIEWER, Role.REVIEWER, Role.ADMIN)
+    print("迁移库检查（SQLite 自测，不代表 MySQL 兼容）：")
+    print(f"- head：{head_revision()}")
+    try:
+        engine, _ = _open_validated_engine(settings)  # 组合根内部复用（同包私有约定）
+    except BrflowError as exc:
+        print("- current：—")
+        print(f"- 结果：不一致（{exc}）", file=sys.stderr)
+        return 1
+    try:
+        r = migrate_check(engine)
+    finally:
+        engine.dispose()
+    print(f"- current：{r['current'] or '—'}")
+    if r["ok"]:
+        print(f"- 结果：一致（current={r['current']}，head={r['head']}）")
+        return 0
+    print(f"- 结果：不一致（{r['mismatch_reason']}）", file=sys.stderr)
+    return 1
 
 
 # ---------------------------------------------------------------- 各命令

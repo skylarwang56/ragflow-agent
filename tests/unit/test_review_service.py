@@ -400,3 +400,31 @@ def test_revision_blocks_stale_auto_approve_until_v2_approved(env):
     # 批准修订版 v2 后，任务可达 approved（重开路径不堵死）
     approve(store, engine, bob, flow_id, 2)
     assert store.get_task("task_stale").status == TaskStatus.APPROVED
+
+
+# ---- T17 复审遗留（T18 补测）：陈旧性检查"更新版本已 rejected → 不阻"分支 ----
+
+def test_revision_rejected_v2_unblocks_task_approval(env):
+    """修订版 v2 被驳回（修订线死亡）后，陈旧性检查不再阻塞：scope 内 v1 批准仍
+    有效，任务可达 approved——不被已死亡的修订线永久堵死。"""
+    from brflow.review.revision import edit_draft
+
+    store, engine, registry = env
+    bob = registry.actor("bob")
+    task = _run_to_pending(store, engine, registry, "task_rej", "demo",
+                           "parse_result_manual.json")
+    scope = dict(task.scope["object_versions"])
+    for oid, ver in scope.items():
+        approve(store, engine, bob, oid, ver)
+    assert store.get_task("task_rej").status == TaskStatus.APPROVED
+
+    oid_v1 = sorted(scope)[0]
+    v2 = edit_draft(store, engine, bob, oid_v1, 1, body="修订正文（虚构演示）",
+                    reason="案例：修订后被驳回")
+    assert store.get_task("task_rej").status == TaskStatus.PENDING_REVIEW  # 新版本待审核 → 阻塞
+
+    reject(store, engine, bob, oid_v1, v2.version, reason="修订驳回（虚构）")
+    # 新版本已 rejected → 不阻：显式重算后任务可达 approved（v1 批准仍有效）
+    maybe_approve_task(store, engine, "task_rej", bob)
+    assert store.get_task("task_rej").status == TaskStatus.APPROVED
+    assert store.get_object(oid_v1, 1).review_state == ReviewState.APPROVED  # v1 不受影响

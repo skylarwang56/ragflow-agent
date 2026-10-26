@@ -149,13 +149,13 @@ def test_draft_edit_creates_v2_and_flow_revise(tmp_path):
     assert " v1 " in r.stdout
 
 
-# ---- 审计链校验入口（T5 AuditVerifier 的 CLI 分发） ----
+# ---- 审计链校验入口（T5 AuditVerifier 的 CLI 分发；T18 起 admin 门禁 + --as-user） ----
 
 def test_audit_verify_on_fresh_chain(tmp_path):
     _build_approved(tmp_path)
-    r = run_cli(["audit", "verify"], cwd=tmp_path)
+    r = run_cli(["audit", "verify", "--as-user", "alice"], cwd=tmp_path)
     assert r.returncode == 0, r.stderr
-    assert "完整" in r.stdout
+    assert "完整" in r.stdout and "条事件" in r.stdout
 
 
 # ---- 评审修复 1：输入强转/形状错误 → rc=1 中文、无裸 traceback ----

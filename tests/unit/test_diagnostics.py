@@ -1,0 +1,252 @@
+"""诊断模块单测（计划 Task 18）：
+
+- ``migrate_check`` 三态：一致 / 未初始化（复用 T17 守卫语义提示 init）/
+  落后（指名 current+head）；
+- ``check_sqlite_integrity`` 两分支：ok 与"返回非 ok"（评审指出的缺口）；
+- ``audit_chain_check``：计数与断链指名 seq；
+- ``doctor_report`` 聚合：全通过 / 库缺失 / 库损坏 / 审计断链 / 身份配置异常。
+
+check_sqlite_integrity 非 ok 分支的可达性实测（Windows / py3.14 / pysqlite，
+probe 记录于本任务提交说明）：数据页字节翻转（含页类型字节、整页清零）与
+writable_schema 改 rootpage 的逻辑损坏，quick_check 在**执行时**即抛
+DatabaseError（"database disk image is malformed"），走异常翻译分支（unit
+test_db 已覆盖）；"返回错误行但语句不抛"的损坏无法用字节翻转稳定构造。
+故按任务简报允许的方案，以 monkeypatch pragma 返回值钉住该分支契约。
+"""
+import sqlite3
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+
+from brflow.audit.service import append_event
+from brflow.diagnostics import audit_chain_check, doctor_report
+from brflow.diagnostics.migrate_check import migrate_check
+from brflow.errors import StorageCorruptError
+from brflow.hashing import canonical_hash
+from brflow.storage.db import check_sqlite_integrity, make_engine
+from brflow.storage.schema import head_revision, upgrade_to_head
+from brflow.storage.tables import audit_events
+
+ROOT = Path(__file__).resolve().parents[2]
+SEED = ROOT / "config" / "identities.example.json"
+
+_ITEMS = ("完整性", "迁移版本", "审计链", "身份配置")
+
+
+@pytest.fixture()
+def engine(settings):
+    settings.data_root.mkdir(parents=True, exist_ok=True)  # 前序约定：测试建库先 mkdir data_root
+    e = make_engine(f"sqlite:///{settings.data_root / 'diag.sqlite3'}")
+    upgrade_to_head(e)
+    return e
+
+
+def _seed_identities(settings) -> Path:
+    settings.identities_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.identities_file.write_bytes(SEED.read_bytes())
+    return settings.identities_file
+
+
+def _db_path(settings) -> Path:
+    return Path(settings.db_url.removeprefix("sqlite:///"))
+
+
+def _items_by_name(report: dict) -> dict:
+    return {i["item"]: i for i in report}
+
+
+# ---- migrate_check：三态 ----
+
+def test_migrate_check_consistent(engine):
+    r = migrate_check(engine)
+    assert r["ok"] is True
+    assert r["current"] == r["head"] == head_revision()
+    assert r["mismatch_reason"] is None
+
+
+def test_migrate_check_uninitialized_hints_init(settings):
+    """有效 sqlite 但从未迁移（外部工具/静默空库，T17 场景）→ ok=False + init 提示。"""
+    settings.data_root.mkdir(parents=True, exist_ok=True)
+    p = settings.data_root / "foreign.sqlite3"
+    con = sqlite3.connect(p)
+    con.execute("CREATE TABLE foreign_tool (x INTEGER)")
+    con.commit()
+    con.close()
+    engine = make_engine(f"sqlite:///{p.as_posix()}")
+    r = migrate_check(engine)
+    assert r["ok"] is False and r["current"] is None
+    assert "未初始化" in r["mismatch_reason"] and "brflow init" in r["mismatch_reason"]
+
+
+def test_migrate_check_behind_names_current_and_head(engine, monkeypatch):
+    # 注意：diagnostics 包把同名函数 re-export 为包属性，``import ... as`` 会绑到
+    # 函数；按模块全名从 sys.modules 取子模块再打补丁。
+    import sys
+
+    mc = sys.modules["brflow.diagnostics.migrate_check"]
+    monkeypatch.setattr(mc, "head_revision", lambda: "9999")
+    r = migrate_check(engine)
+    assert r["ok"] is False
+    assert r["current"] == "0001" and r["head"] == "9999"
+    assert "0001" in r["mismatch_reason"] and "9999" in r["mismatch_reason"]
+    assert "db upgrade" in r["mismatch_reason"]
+
+
+# ---- check_sqlite_integrity：两分支 ----
+
+def test_integrity_ok_on_healthy_db(engine):
+    check_sqlite_integrity(engine)  # 不抛 = 通过
+
+
+def test_integrity_non_ok_branch_raises_storage_corrupt(settings, monkeypatch):
+    """评审缺口：``result != "ok"`` 分支——非 ok 必须 StorageCorruptError，
+    消息带 quick_check 实际输出与 --isolate-corrupted 指引，不得静默继续。"""
+    settings.data_root.mkdir(parents=True, exist_ok=True)
+    engine = make_engine(f"sqlite:///{settings.data_root / 'healthy.sqlite3'}")
+    upgrade_to_head(engine)
+    from sqlalchemy.engine import Connection
+
+    class _FakeResult:
+        def scalar(self):
+            return "*** in database main - page 4 is never used"
+
+    def _fake_exec_driver_sql(self, statement, *args, **kwargs):
+        assert "quick_check" in statement  # 仅拦完整性 pragma
+        return _FakeResult()
+
+    monkeypatch.setattr(Connection, "exec_driver_sql", _fake_exec_driver_sql)
+    with pytest.raises(StorageCorruptError) as ei:
+        check_sqlite_integrity(engine)
+    assert "page 4 is never used" in str(ei.value)
+    assert "--isolate-corrupted" in str(ei.value)
+
+
+# ---- audit_chain_check：计数与断链指名 seq ----
+
+def test_audit_chain_check_ok_counts_events(engine):
+    with engine.begin() as conn:
+        append_event(conn, actor="alice", action="task_create",
+                     entity_type="task", entity_id="t1")
+        append_event(conn, actor="alice", action="task_create",
+                     entity_type="task", entity_id="t2")
+    ok, detail = audit_chain_check(engine)
+    assert ok is True
+    assert detail == "完整 2 条事件"
+
+
+def test_audit_chain_check_names_forged_seq(engine):
+    """追加-only 触发器只拒 UPDATE/DELETE；伪造合法 INSERT（自身 hash 正确、
+    prev_hash 假装从 GENESIS 重开）是真实威胁面，必须检出并指名 seq。"""
+    with engine.begin() as conn:
+        append_event(conn, actor="alice", action="task_create",
+                     entity_type="task", entity_id="t1")
+    forged = {"event_id": "evt_forged", "ts": "2026-01-01T00:00:00Z", "actor": "mallory",
+              "action": "forge", "entity_type": "task", "entity_id": "t1",
+              "entity_version": None, "content_hash": None, "task_id": None,
+              "details": {}, "prev_hash": "GENESIS"}
+    with engine.begin() as conn:
+        conn.execute(audit_events.insert().values(**forged, hash=canonical_hash(forged)))
+    with engine.connect() as conn:
+        seq = conn.execute(
+            sa.text("SELECT seq FROM audit_events WHERE event_id='evt_forged'")).scalar()
+    ok, detail = audit_chain_check(engine)
+    assert ok is False
+    assert f"seq={seq}" in detail and "断链" in detail
+
+
+# ---- doctor_report：聚合 ----
+
+def test_doctor_all_ok(settings):
+    settings.data_root.mkdir(parents=True, exist_ok=True)
+    engine = make_engine(settings.db_url)
+    upgrade_to_head(engine)
+    engine.dispose()
+    _seed_identities(settings)
+    report = doctor_report(settings)
+    items = _items_by_name(report)
+    assert set(items) == set(_ITEMS)
+    assert all(i["ok"] for i in report), report
+    assert "条事件" in items["审计链"]["detail"]
+    assert "不代表 MySQL 兼容" in items["迁移版本"]["detail"]
+
+
+def test_doctor_missing_db_hints_init(settings):
+    """目录在、库文件缺（T17 教训子情形）：库相关三项失败且提示 init，总体失败。"""
+    settings.data_root.mkdir(parents=True, exist_ok=True)
+    _seed_identities(settings)
+    report = doctor_report(settings)
+    items = _items_by_name(report)
+    assert items["完整性"]["ok"] is False
+    assert "brflow init" in items["完整性"]["detail"]
+    assert items["迁移版本"]["ok"] is False
+    assert items["审计链"]["ok"] is False
+    assert items["身份配置"]["ok"] is True
+    assert not all(i["ok"] for i in report)
+
+
+def test_doctor_reports_corrupt_db(settings):
+    settings.data_root.mkdir(parents=True, exist_ok=True)
+    engine = make_engine(settings.db_url)
+    upgrade_to_head(engine)
+    engine.dispose()
+    _seed_identities(settings)
+    db = _db_path(settings)
+    raw = bytearray(db.read_bytes())
+    raw[100:108] = b"DEADBEEF"  # 破坏页 1（同 unit/test_db 与 e2e 守卫实测位）
+    db.write_bytes(bytes(raw))
+    report = doctor_report(settings)
+    items = _items_by_name(report)
+    assert items["完整性"]["ok"] is False
+    assert "隔离" in items["完整性"]["detail"] or "损坏" in items["完整性"]["detail"]
+    assert items["迁移版本"]["ok"] is False  # 未检查（库不可用）也计失败
+    assert items["审计链"]["ok"] is False
+
+
+def test_doctor_detects_broken_audit_chain(settings):
+    settings.data_root.mkdir(parents=True, exist_ok=True)
+    engine = make_engine(settings.db_url)
+    upgrade_to_head(engine)
+    with engine.begin() as conn:
+        append_event(conn, actor="alice", action="task_create",
+                     entity_type="task", entity_id="t1")
+    forged = {"event_id": "evt_forged_doc", "ts": "2026-01-01T00:00:00Z",
+              "actor": "mallory", "action": "forge", "entity_type": "task",
+              "entity_id": "t1", "entity_version": None, "content_hash": None,
+              "task_id": None, "details": {}, "prev_hash": "GENESIS"}
+    with engine.begin() as conn:
+        conn.execute(audit_events.insert().values(**forged, hash=canonical_hash(forged)))
+    engine.dispose()
+    _seed_identities(settings)
+    report = doctor_report(settings)
+    items = _items_by_name(report)
+    assert items["完整性"]["ok"] is True and items["迁移版本"]["ok"] is True
+    assert items["审计链"]["ok"] is False
+    assert "seq=" in items["审计链"]["detail"]
+    assert not all(i["ok"] for i in report)
+
+
+def test_doctor_reports_missing_identities(settings):
+    settings.data_root.mkdir(parents=True, exist_ok=True)
+    engine = make_engine(settings.db_url)
+    upgrade_to_head(engine)
+    engine.dispose()
+    # 身份配置缺省（未 init --identities）：独立于库，始终检查
+    report = doctor_report(settings)
+    items = _items_by_name(report)
+    assert items["身份配置"]["ok"] is False
+    assert "身份配置" in items["身份配置"]["detail"] or "identities" in items["身份配置"]["detail"]
+
+
+def test_doctor_reports_broken_identities(settings):
+    settings.data_root.mkdir(parents=True, exist_ok=True)
+    engine = make_engine(settings.db_url)
+    upgrade_to_head(engine)
+    engine.dispose()
+    settings.identities_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.identities_file.write_text('{"users": [{"user_id": "x", "roles": ["root"]}]}',
+                                        encoding="utf-8")
+    report = doctor_report(settings)
+    items = _items_by_name(report)
+    assert items["身份配置"]["ok"] is False
+    assert "roles" in items["身份配置"]["detail"]

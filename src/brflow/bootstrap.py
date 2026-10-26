@@ -23,17 +23,11 @@ from .config import Settings
 from .errors import BrflowError, StorageCorruptError
 from .storage.db import check_sqlite_integrity, make_engine
 from .storage.repo import Store
-from .storage.schema import _MIGRATIONS_DIR, current_revision, upgrade_to_head
+from .storage.schema import current_revision, head_revision, upgrade_to_head
 
 
 def _db_path(settings: Settings) -> Path:
     return Path(settings.db_url.removeprefix("sqlite:///"))
-
-
-def _head_revision() -> str:
-    from alembic.script import ScriptDirectory
-
-    return ScriptDirectory(str(_MIGRATIONS_DIR)).get_current_head()
 
 
 def _translate_open_error(exc: OperationalError, db_path: Path) -> BrflowError:
@@ -163,7 +157,7 @@ def open_store(settings: Settings) -> tuple[Store, IdentityRegistry]:
         raise BrflowError(
             f"库未初始化（缺少迁移版本表）：{db_path}。"
             "该文件可能是外部工具或 SQLite 静默创建的空库；请先运行 brflow init。") from exc
-    head = _head_revision()
+    head = head_revision()
     if revision != head:
         engine.dispose()
         raise BrflowError(
