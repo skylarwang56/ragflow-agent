@@ -9,7 +9,8 @@
   （maybe_approve_task：状态+记录双查，被驳回 ≠ 有效批准），条件不满足一律
   静默返回（不是错误）；
 - resolve ≠ 批准：只更新 finding，绝不触发任务状态重算；
-- reject 幂等：同三元组二次驳回回读既有记录返回（记 reject_idempotent 事件），
+- reject 幂等：同三元组二次驳回回读既有记录返回（记 reject_idempotent 事件，
+  details 保留本轮理由）并对账对象状态（重批后再驳回生效），
   幻影 review_id 与重复 reject 事件不会产生；
 - 状态推进由程序负责：任务推进经 try_acquire_task 换发 token + transition 白名单。
 """
@@ -135,7 +136,12 @@ def reject(store, engine, actor, obj_id: str, version: int, reason: str) -> Revi
             append_event(conn, actor=actor.user_id, action="reject_idempotent",
                          entity_type="object", entity_id=obj_id, entity_version=version,
                          content_hash=content_hash, task_id=obj.created_in_task,
-                         details={"review_id": existing.review_id})
+                         details={"review_id": existing.review_id, "note": reason})
+        # 状态对账（镜像 approve 幂等分支）：重批后再驳回必须生效——对象当前状态
+        # 若非 rejected（如同三元组 re-approve 后的 approved），随本次否决翻转，
+        # 防止审核者最新驳回被幂等早退吞掉后任务仍可达 approved
+        if obj.review_state != ReviewState.REJECTED:
+            store.update_review_state(obj_id, version, ReviewState.REJECTED)
         return existing
     record = ReviewRecord(review_id=ids.new_review_id(), object_id=obj_id, version=version,
                           content_hash=content_hash, decision=Decision.REJECTED,

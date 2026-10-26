@@ -331,3 +331,36 @@ def test_reject_is_idempotent_no_phantom_record(env_with_pending_task):
             {"o": oid}).scalar()
     assert rows == 1                                   # review_records 仍只有一行
     assert ev_reject == 1 and ev_idem == 1             # 首次记 reject，重入记 reject_idempotent
+
+
+# ---- 复审修复：重批后再驳回必须生效（状态对账 + 保留本轮理由） ----
+
+def test_reject_after_reapprove_reconciles_state(env_with_pending_task):
+    store, engine, registry, task = env_with_pending_task
+    bob = registry.actor("bob")
+    items = sorted(task.scope["object_versions"].items())
+    (x, ver), rest = items[0], items[1:]
+
+    approve(store, engine, bob, x, ver)
+    r1 = reject(store, engine, bob, x, ver, reason="第一轮驳回（虚构）")
+    # 重提 + re-approve（同修复 1 场景的模拟方式：P0 无独立重提入口）
+    store.update_review_state(x, ver, ReviewState.PENDING_REVIEW)
+    approve(store, engine, bob, x, ver)
+    assert store.get_object(x, ver).review_state == ReviewState.APPROVED
+
+    # 重批后再驳回：不得被幂等早退吞掉
+    r2 = reject(store, engine, bob, x, ver, reason="重批后复核驳回（本轮理由）")
+    assert r2.review_id == r1.review_id  # 同三元组仍是同一条落库记录
+    assert store.get_object(x, ver).review_state == ReviewState.REJECTED  # 状态对账翻转
+    with engine.connect() as conn:
+        detail = conn.execute(text(
+            "SELECT details FROM audit_events WHERE action='reject_idempotent' "
+            "AND entity_id=:o ORDER BY seq DESC LIMIT 1"), {"o": x}).scalar()
+    assert json.loads(detail)["note"] == "重批后复核驳回（本轮理由）"  # 事件保留本轮 note
+
+    # 对象已被否决：即便其余对象全部批准、demo 任务无阻断发现，任务也不得 approved
+    for oid, v in rest:
+        approve(store, engine, bob, oid, v)
+    assert store.get_task(task.task_id).status == TaskStatus.PENDING_REVIEW
+    maybe_approve_task(store, engine, task.task_id, bob)  # 显式重算同样不得推进
+    assert store.get_task(task.task_id).status == TaskStatus.PENDING_REVIEW
