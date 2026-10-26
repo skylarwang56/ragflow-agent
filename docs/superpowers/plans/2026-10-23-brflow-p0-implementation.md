@@ -2826,7 +2826,7 @@ def test_run_normal_path_to_pending_review(env):
     assert len(objs) == 6  # S1..S4 + P1 + P2
     flow_p2 = store.get_flow_relations([k for k, o in store.latest_versions(list(objs)).items()
                                         if o.otype == "process" and "导出" in o.title][0], 1)
-    assert [f.step_object_id for f in flow_p2].count(flow_p2[0].step_object_id) == 1  # S2 在 P2 两位置
+    assert [f.step_object_id for f in flow_p2].count(flow_p2[0].step_object_id) == 2  # S2 在 P2 两位置（案例 C）
     assert len({f.position for f in flow_p2}) == 3
     for oid in objs:
         assert store.get_object(oid, 1).review_state == ReviewState.PENDING_REVIEW
