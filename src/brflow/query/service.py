@@ -1,0 +1,194 @@
+"""查询 Service（计划 Task 16）：preview/formal 双态、版本锁定与选版消歧、
+流程展开与去重、完整性缺项、ACL 占位/拒绝。
+
+语义（spec §10、AGENTS.md §4）：
+- formal 恒空集：P0 无发布通道（发布属 P2+），先于一切读取返回空集+原因；
+- 只读已发布：P0 模拟下 approved 即可检索——选版候选 = approved 且 can_see；
+- 版本锁定：流程展开按 flow_steps 关系快照锁定 (step_object_id, step_version)，
+  不取最新（案例 H：步骤出 v2 后流程 v1 仍返回锁定的 v1 内容）；
+- 选版：显式 version 直接校验批准+可见；否则恰一合格版本取之，0 →
+  VersionNotApprovedError，>1 → AmbiguousVersionError（候选已过 ACL）；
+  in_flow 给定时用该流程关系锁定的步骤版本消歧；
+- ACL：直接目标不可见 → PermissionDeniedError；展开中不可见步骤 → 占位
+  {"placeholder": True, "note": "无权限（已过滤）"}（不泄漏 ID/标题/来源/图片路径，
+  与 T14 报告同一措辞；计划测试断言占位不含 object_id 键，故不采用报告的
+  "object_id": None 形状）；配图按资产标签二次过滤；
+- 完整性：check_flow_completeness 生成缺项（no_permission 不泄漏步骤 ID）；
+  complete=False 时附中文提示——命中部分步骤不代表流程完整（AGENTS.md §4，
+  计划输出结构未含该提示字段，实现者补充 note，已在实现记录注明）；
+- 单步问题只返回目标对象 + 前置条件 + 被引关系，不无条件展开全流程；
+- 对象集合按 (object_id, version) 去重（共享步骤合并视图载体）；
+- related_flows 只列已批准且可见的流程（关系展开不绕过权限、不含未发布内容）；
+- 查询为只读操作：不写库、不改状态（计划未要求查询审计事件，未添加）。
+"""
+from ..auth.service import can_see, ensure_visible
+from ..errors import (AmbiguousVersionError, PermissionDeniedError,
+                      VersionNotApprovedError)
+from ..models.enums import ReviewState
+from ..models.objects import ObjectVersion
+from ..pipeline.checkers import check_flow_completeness
+
+_FORMAL_REASON = "P0 无发布能力：formal 模式只返回已发布内容，当前为空集"
+
+
+def _formal_result() -> dict:
+    """formal 短路：恒空集 + 原因（不做任何对象读取，避免时序差异）。"""
+    return {"complete": False, "results": [], "reason": _FORMAL_REASON}
+
+
+def _select_version(store, actor, obj_id: str, version: int | None = None,
+                    in_flow: str | None = None,
+                    flow_version: int | None = None) -> ObjectVersion:
+    """选版助手：候选 = 全部版本中 review_state=approved 且 can_see。
+
+    显式 version 直接校验存在+可见+批准；in_flow 给定（且未显式指定版本）时用该
+    流程关系锁定的 step_version；否则恰一合格版本取之，多 → AmbiguousVersionError
+    （候选已过 ACL），0 → VersionNotApprovedError。
+    """
+    if in_flow is not None and version is None:
+        fv = flow_version if flow_version is not None else _select_version(store, actor, in_flow).version
+        locked = [r for r in store.get_flow_relations(in_flow, fv)
+                  if r.step_object_id == obj_id]
+        if not locked:
+            raise VersionNotApprovedError(
+                f"流程 {in_flow} v{fv} 未引用步骤 {obj_id}，无法按流程锁定版本")
+        version = locked[0].step_version
+    if version is not None:
+        v = store.get_object(obj_id, version)
+        if v is None:
+            raise VersionNotApprovedError(f"对象版本不存在：{obj_id} v{version}")
+        ensure_visible(actor, v.access_labels, f"对象 {obj_id} v{version}")
+        if v.review_state != ReviewState.APPROVED:
+            raise VersionNotApprovedError(
+                f"对象 {obj_id} v{version} 未批准（当前 {v.review_state.value}），不可检索")
+        return v
+    versions = store.list_versions(obj_id)
+    if not versions:
+        raise VersionNotApprovedError(f"对象不存在：{obj_id}")
+    if not any(can_see(actor, v.access_labels) for v in versions):
+        raise PermissionDeniedError(f"无权限访问：对象 {obj_id}")
+    candidates = [v for v in versions
+                  if v.review_state == ReviewState.APPROVED and can_see(actor, v.access_labels)]
+    if len(candidates) == 1:
+        return candidates[0]
+    if candidates:
+        raise AmbiguousVersionError(
+            f"对象 {obj_id} 存在多个已批准且可见的版本，请指定版本后重试",
+            candidates=[{"version": v.version, "title": v.title} for v in candidates])
+    raise VersionNotApprovedError(
+        f"对象 {obj_id} 没有已批准且对当前身份可见的版本，不可检索")
+
+
+def _object_payload(store, actor, v: ObjectVersion) -> dict:
+    """对象载荷：配图按资产标签二次过滤，不可见资产不泄漏 ID/路径/哈希。"""
+    images: list[dict] = []
+    filtered = 0
+    for aid in v.image_refs:
+        a = store.get_asset(aid)
+        if a is not None and can_see(actor, a.access_labels):
+            images.append({"asset_id": a.asset_id, "origin": a.origin.value})
+        else:
+            filtered += 1
+    payload = {
+        "object_id": v.object_id, "version": v.version, "otype": v.otype.value,
+        "title": v.title, "body": v.body, "applicability": v.applicability,
+        "images": images,
+    }
+    if filtered:
+        payload["images_note"] = f"部分配图因权限已过滤（共 {filtered} 张）"
+    return payload
+
+
+def query_flow(store, actor, flow_id: str, version: int | None = None,
+               mode: str = "preview") -> dict:
+    """流程查询：按 flow_steps 关系快照展开步骤（position 有序）。
+
+    formal → 恒空集 + 原因；preview → 流程对象选版（显式 version 校验批准+可见，
+    否则恰一合格版本）→ 逐步骤批准+可见判定（不可见 → 占位）→ 完整性缺项清单。
+    返回 {mode, flow, objects: {obj_id@ver: payload}（去重集合）, order: [refs],
+    complete, missing[, note]}。
+    """
+    if mode == "formal":
+        return _formal_result()
+    flow = _select_version(store, actor, flow_id, version)
+    rels = store.get_flow_relations(flow_id, flow.version)  # 关系快照锁定，不取最新
+
+    locked: dict[str, int] = {}
+    visible_keys: set[tuple[str, int]] = set()
+    approved_keys: set[tuple[str, int]] = set()
+    payloads: dict[str, dict] = {}
+    order: list[dict] = []
+    for r in rels:
+        key = (r.step_object_id, r.step_version)
+        locked[r.step_object_id] = r.step_version
+        v = store.get_object(r.step_object_id, r.step_version)
+        if v is not None and can_see(actor, v.access_labels):
+            visible_keys.add(key)
+            if v.review_state == ReviewState.APPROVED:
+                approved_keys.add(key)
+                payloads[f"{v.object_id}@{v.version}"] = _object_payload(store, actor, v)
+            order.append({"step_object_id": r.step_object_id,
+                          "step_version": r.step_version,
+                          "position": r.position, "conditions": r.conditions})
+        else:
+            # 不可见（或引用缺失）：占位，不泄漏 ID/标题/来源/图片路径
+            order.append({"placeholder": True, "note": "无权限（已过滤）"})
+
+    missing = check_flow_completeness(flow_id, flow.version, locked,
+                                      approved_keys, visible_keys)
+    result = {
+        "mode": mode,
+        "flow": {"object_id": flow.object_id, "version": flow.version,
+                 "otype": flow.otype.value, "title": flow.title, "body": flow.body},
+        "objects": payloads,
+        "order": order,
+        "complete": not missing,
+        "missing": missing,
+    }
+    if missing:
+        result["note"] = ("流程可能不完整：以上为按已审核且可见数据展开的部分视图，"
+                          "命中部分步骤不代表流程完整")
+    return result
+
+
+def query_step(store, actor, step_id: str, version: int | None = None,
+               in_flow: str | None = None, flow_version: int | None = None,
+               mode: str = "preview") -> dict:
+    """单步查询：目标步骤 + 配图 + 前置条件 + related_flows（不展开全流程）。
+
+    in_flow 给定 → 取该流程关系上的 position/conditions 作为前置（版本按关系
+    锁定，可消歧）；related_flows = 该步骤版本被哪些已批准且可见的流程引用
+    （含各自 position/conditions），是共享步骤合并视图去重的载体。
+    """
+    if mode == "formal":
+        return _formal_result()
+    step = _select_version(store, actor, step_id, version, in_flow, flow_version)
+    result: dict = {
+        "mode": mode,
+        "object": _object_payload(store, actor, step),
+        "in_flow": None,
+        "related_flows": [],
+    }
+    if in_flow is not None:
+        fv = flow_version if flow_version is not None else _select_version(store, actor, in_flow).version
+        refs = [r for r in store.get_flow_relations(in_flow, fv)
+                if r.step_object_id == step_id and r.step_version == step.version]
+        if not refs:
+            raise VersionNotApprovedError(
+                f"流程 {in_flow} v{fv} 未以版本 {step.version} 引用步骤 {step_id}")
+        result["in_flow"] = [{"flow_id": in_flow, "flow_version": fv,
+                              "position": r.position, "conditions": r.conditions}
+                             for r in refs]
+
+    # related_flows：只列已批准且可见的流程（关系展开不绕过权限、不含未发布内容）
+    for r in store.flows_referencing(step.object_id, step.version):
+        fv_obj = store.get_object(r.flow_object_id, r.flow_version)
+        if (fv_obj is None or fv_obj.review_state != ReviewState.APPROVED
+                or not can_see(actor, fv_obj.access_labels)):
+            continue
+        result["related_flows"].append({"flow_id": r.flow_object_id,
+                                        "flow_version": r.flow_version,
+                                        "position": r.position,
+                                        "conditions": r.conditions})
+    result["related_flows"].sort(key=lambda f: (f["flow_id"], f["position"]))
+    return result
