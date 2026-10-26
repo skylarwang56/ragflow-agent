@@ -156,3 +156,56 @@ def test_audit_verify_on_fresh_chain(tmp_path):
     r = run_cli(["audit", "verify"], cwd=tmp_path)
     assert r.returncode == 0, r.stderr
     assert "完整" in r.stdout
+
+
+# ---- 评审修复 1：输入强转/形状错误 → rc=1 中文、无裸 traceback ----
+
+def test_relations_bad_type_fails_clean(tmp_path):
+    _init(tmp_path)
+    relf = tmp_path / "rels.json"
+    relf.write_text(json.dumps([{"step_object_id": "obj_x", "step_version": "abc",
+                                 "position": 1, "conditions": {}}], ensure_ascii=False),
+                    encoding="utf-8")
+    r = run_cli(["flow", "revise", "obj_nope", "--base-version", "1",
+                 "--relations-file", str(relf), "--as-user", "alice",
+                 "--reason", "坏输入演示（虚构）"], cwd=tmp_path)
+    assert r.returncode == 1, r.stdout
+    assert "step_version" in r.stderr and "rels.json" in r.stderr
+    assert "Traceback" not in r.stderr
+
+
+def test_draft_edit_bad_input_files_fail_clean(tmp_path):
+    _init(tmp_path)
+    appl = tmp_path / "appl.json"
+    appl.write_text("[1, 2]", encoding="utf-8")  # 非 JSON 对象
+    r = run_cli(["draft", "edit", "obj_nope", "--base-version", "1",
+                 "--set-applicability-file", str(appl), "--as-user", "alice",
+                 "--reason", "坏输入演示（虚构）"], cwd=tmp_path)
+    assert r.returncode == 1, r.stdout
+    assert "适用条件" in r.stderr and "Traceback" not in r.stderr
+
+    src = tmp_path / "sources.json"
+    src.write_text('[{"document_id": "doc_1"}]', encoding="utf-8")  # 缺 locator/excerpt_hash
+    r = run_cli(["draft", "edit", "obj_nope", "--base-version", "1",
+                 "--set-sources-file", str(src), "--as-user", "alice",
+                 "--reason", "坏输入演示（虚构）"], cwd=tmp_path)
+    assert r.returncode == 1, r.stdout
+    assert "locator" in r.stderr and "sources.json" in r.stderr
+    assert "Traceback" not in r.stderr
+
+
+# ---- 评审修复 2：导入/任务为 admin 门禁（spec §11.1），viewer 全链拒绝 ----
+
+def test_viewer_cannot_import_or_run_tasks(tmp_path):
+    _init(tmp_path)
+    r = run_cli(["import-docs", str(DEMO), "--as-user", "carol"], cwd=tmp_path)
+    assert r.returncode == 1 and "角色不足" in r.stderr
+    assert "Traceback" not in r.stderr
+    r = run_cli(["task", "create", "--document", "doc_x", "--as-user", "carol"], cwd=tmp_path)
+    assert r.returncode == 1 and "角色不足" in r.stderr
+    # 门禁先于任务存在性检查：viewer 不能借 run 探测任务
+    r = run_cli(["task", "run", "task_nope", "--as-user", "carol"], cwd=tmp_path)
+    assert r.returncode == 1 and "角色不足" in r.stderr
+    # 全链无任何写入：admin 视角确认无任务产生
+    r = run_cli(["task", "list", "--as-user", "alice"], cwd=tmp_path)
+    assert r.returncode == 0 and "暂无任务" in r.stdout

@@ -120,3 +120,25 @@ def test_unknown_identity_rejected(tmp_path):
     r = run_cli(["task", "list", "--as-user", "mallory"], cwd=tmp_path)
     assert r.returncode == 1 and "未配置身份" in r.stderr
     assert "Traceback" not in r.stderr
+
+
+# ---- 评审修复 4：db upgrade 拒绝外部库/未初始化库（与 init 隔离纪律对称） ----
+
+def test_db_upgrade_rejects_uninitialized_db(tmp_path):
+    run_cli(["init", "--identities", str(SEED)], cwd=tmp_path)
+    r = run_cli(["db", "upgrade"], cwd=tmp_path)  # 已初始化：head 无待定迁移，成功
+    assert r.returncode == 0, r.stderr
+    # 换成"有效但未初始化"的外部库文件（T2 场景）
+    db = db_file(tmp_path)
+    db.unlink()
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE foreign_tool (x INTEGER)")
+    con.commit()
+    con.close()
+    r = run_cli(["db", "upgrade"], cwd=tmp_path)
+    assert r.returncode == 1 and "未初始化" in r.stderr and "init" in r.stderr
+    assert "Traceback" not in r.stderr
+    # 外部库未被接管：仍无 brflow 表（brflow init 才会建）
+    names = {row[0] for row in sqlite3.connect(db).execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert names == {"foreign_tool"}

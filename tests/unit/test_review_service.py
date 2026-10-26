@@ -364,3 +364,39 @@ def test_reject_after_reapprove_reconciles_state(env_with_pending_task):
     assert store.get_task(task.task_id).status == TaskStatus.PENDING_REVIEW
     maybe_approve_task(store, engine, task.task_id, bob)  # 显式重算同样不得推进
     assert store.get_task(task.task_id).status == TaskStatus.PENDING_REVIEW
+
+
+# ---- 评审修复 3：修订陈旧性阻断自动批准（批准路径不得绕回 approved） ----
+
+def test_revision_blocks_stale_auto_approve_until_v2_approved(env):
+    """flow revise 后任务回待审核；对无关对象幂等 re-approve 不得把任务推回
+    approved（修订版从未获批，旧批准不授权新内容）；修订版 v2 获批后任务才可
+    approved（重开路径不堵死）。"""
+    from brflow.review.revision import revise_flow
+
+    store, engine, registry = env
+    bob = registry.actor("bob")
+    task = _run_to_pending(store, engine, registry, "task_stale", "demo",
+                           "parse_result_manual.json")
+    scope = dict(task.scope["object_versions"])
+    for oid, ver in scope.items():
+        approve(store, engine, bob, oid, ver)
+    assert store.get_task("task_stale").status == TaskStatus.APPROVED
+
+    latest = store.latest_versions(list(scope))
+    flow_id = next(oid for oid, v in latest.items()
+                   if v.otype.value == "process" and "查询" in v.title)
+    step_id = next(oid for oid, v in latest.items() if v.otype.value == "step")
+
+    revise_flow(store, engine, bob, flow_id, 1,
+                [{"step_object_id": step_id, "step_version": 1, "position": 1,
+                  "conditions": {}}], reason="流程修订演示（虚构）")
+    assert store.get_task("task_stale").status == TaskStatus.PENDING_REVIEW
+
+    # 无关对象（步骤 v1）幂等 re-approve：不得把任务绕回 approved
+    approve(store, engine, bob, step_id, 1)  # 幂等路径仍会重算任务状态
+    assert store.get_task("task_stale").status == TaskStatus.PENDING_REVIEW
+
+    # 批准修订版 v2 后，任务可达 approved（重开路径不堵死）
+    approve(store, engine, bob, flow_id, 2)
+    assert store.get_task("task_stale").status == TaskStatus.APPROVED

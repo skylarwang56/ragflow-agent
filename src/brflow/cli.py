@@ -7,6 +7,9 @@
 - 所有受控命令 ``--as-user`` 必填，未知身份默认拒绝（UnknownIdentityError → 1）；
 - ``publish`` 为 P2+ 预留：明确提示不接入发布通道，退出码 2；
 - ``migrate-db --check`` 属 Task 18（migrate_check 模块落地后在 T18 接入分发）；
+- 角色（spec §11.1）：import-docs 与 task create/run/resume 需 admin；export 已有
+  各自门禁；task/review 的 list|show 与 audit verify 本轮不扩权改造（保持现状），
+  T18 接入中台身份时统一对齐；
 - export package 输出展示目标 dataset（P0 为 SIMULATED 声明）与对象版本清单
   （复用快照 manifest）——满足"发布前展示目标与版本"的可追溯基础。
 """
@@ -183,8 +186,21 @@ def _dispatch(args) -> int:
     if args.cmd == "audit":
         return _audit_verify(store)
     actor = registry.actor(args.as_user)  # 未知身份 → UnknownIdentityError → 退出码 1
+    _require_command_role(args, actor)
     handler = _HANDLERS[args.cmd]
     return handler(args, settings, store, actor)
+
+
+# spec §11.1：admin=导入/任务/导出/审计——导入与任务生命周期（create/run/resume）
+# 为 admin 门禁；export 已有各自门禁（report=viewer+，package=reviewer+，T14/T15
+# 语义），不在此重复。read-only 的 task/review list|show 与 audit verify（无
+# --as-user）本轮不扩权改造，保持现状，T18 接入中台身份时对齐。
+_TASK_ADMIN_CMDS = ("create", "run", "resume")
+
+
+def _require_command_role(args, actor) -> None:
+    if args.cmd == "import-docs" or (args.cmd == "task" and args.taskcmd in _TASK_ADMIN_CMDS):
+        require_role(actor, Role.ADMIN)  # 不足 → PermissionDeniedError（角色不足）→ 退出码 1
 
 
 def _audit_verify(store) -> int:
@@ -349,9 +365,9 @@ def _cmd_draft(args, settings, store, actor) -> int:
     if args.set_image_refs is not None:
         changes["image_refs"] = list(args.set_image_refs)
     if args.set_applicability_file is not None:
-        changes["applicability"] = _read_json(args.set_applicability_file)
+        changes["applicability"] = _read_applicability(args.set_applicability_file)
     if args.set_sources_file is not None:
-        changes["sources"] = _read_json(args.set_sources_file)
+        changes["sources"] = _read_sources(args.set_sources_file)
     if not changes:
         raise BrflowError("draft edit 需要至少一个 --set-* 修订项")
     v = edit_draft(store, store.engine, actor, args.object_id, args.base_version,
@@ -469,21 +485,65 @@ def _read_json(path: Path):
 
 
 def _read_relations(path: Path) -> list[dict]:
-    """关系文件 → 修订条目（flow_object_id/flow_version 由修订服务以新版本补全）。"""
+    """关系文件 → 修订条目（flow_object_id/flow_version 由修订服务以新版本补全）。
+
+    类型/形状错误一律 BrflowError（中文、指名条目序号与字段），不裸 traceback。
+    """
     data = _read_json(path)
     if not isinstance(data, list) or not data:
         raise BrflowError(f"关系文件应为非空 JSON 数组：{path}")
     entries = []
-    for e in data:
+    for idx, e in enumerate(data, start=1):
         if (not isinstance(e, dict) or "step_object_id" not in e
                 or "step_version" not in e or "position" not in e):
             raise BrflowError(
-                f"关系文件条目缺少 step_object_id/step_version/position：{path}")
-        entries.append({"step_object_id": str(e["step_object_id"]),
-                        "step_version": int(e["step_version"]),
-                        "position": int(e["position"]),
-                        "conditions": e.get("conditions", {})})
+                f"关系文件第 {idx} 条缺少 step_object_id/step_version/position：{path}")
+        try:
+            entries.append({"step_object_id": str(e["step_object_id"]),
+                            "step_version": int(e["step_version"]),
+                            "position": int(e["position"]),
+                            "conditions": e.get("conditions", {})})
+        except (TypeError, ValueError) as exc:
+            raise BrflowError(
+                f"关系文件第 {idx} 条的 step_version/position 必须是整数，"
+                f"文件：{path}（{exc}）") from exc
     return entries
+
+
+def _read_applicability(path: Path) -> dict:
+    """适用条件文件必须为 JSON 对象（dict() 对列表/标量的 TypeError 在此收口）。"""
+    data = _read_json(path)
+    if not isinstance(data, dict):
+        raise BrflowError(f"适用条件文件应为 JSON 对象（键值结构）：{path}")
+    return data
+
+
+_SOURCE_FIELDS = ("document_id", "locator", "excerpt_hash")
+
+
+def _read_sources(path: Path) -> list[dict]:
+    """来源引用文件必须为 JSON 数组，每条恰含 SourceRef 三字段且类型正确
+    （SourceRef(**s) 的 ValidationError 在此收口）。"""
+    data = _read_json(path)
+    if not isinstance(data, list):
+        raise BrflowError(f"来源引用文件应为 JSON 数组：{path}")
+    for idx, s in enumerate(data, start=1):
+        if not isinstance(s, dict):
+            raise BrflowError(f"来源引用文件第 {idx} 条应为 JSON 对象：{path}")
+        if not set(s).issubset(_SOURCE_FIELDS):
+            extra = sorted(set(s) - set(_SOURCE_FIELDS))
+            raise BrflowError(
+                f"来源引用文件第 {idx} 条含未知字段 {extra}（仅允许 "
+                f"{list(_SOURCE_FIELDS)}）：{path}")
+        missing = [k for k in _SOURCE_FIELDS if k not in s]
+        if missing:
+            raise BrflowError(f"来源引用文件第 {idx} 条缺少字段 {missing}：{path}")
+        if not isinstance(s["document_id"], str) or not isinstance(s["locator"], dict) \
+                or not isinstance(s["excerpt_hash"], str):
+            raise BrflowError(
+                f"来源引用文件第 {idx} 条类型错误：document_id/excerpt_hash 须为字符串、"
+                f"locator 须为对象：{path}")
+    return data
 
 
 _HANDLERS = {

@@ -125,9 +125,24 @@ def init_store(settings: Settings, *, identities: Path | None,
 
 
 def upgrade_store(settings: Settings) -> int:
-    """brflow db upgrade：显式执行待定 schema 迁移（普通命令不自动升级）。"""
+    """brflow db upgrade：显式执行待定 schema 迁移（普通命令不自动升级）。
+
+    库文件存在但未初始化（无 alembic_version 表/无版本记录，如外部工具或 SQLite
+    静默创建的空库）→ 拒绝并提示 init：不静默接管外部库，与 init 的
+    --isolate-corrupted 显式隔离纪律对称（评审修复 4；选简单方案，不加额外旗标）。
+    """
     engine, db_path = _open_validated_engine(settings)
     try:
+        try:
+            revision = current_revision(engine)
+        except OperationalError as exc:
+            raise BrflowError(
+                f"库未初始化（缺少迁移版本表）：{db_path}。"
+                "brflow db upgrade 不接管外部库或空库文件；请先运行 brflow init。") from exc
+        if revision is None:
+            raise BrflowError(
+                f"库未初始化（无迁移版本记录）：{db_path}。"
+                "brflow db upgrade 不接管外部库或空库文件；请先运行 brflow init。")
         upgrade_to_head(engine)
     finally:
         engine.dispose()

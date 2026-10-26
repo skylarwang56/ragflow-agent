@@ -5,6 +5,9 @@
   幂等回放记 approve_idempotent 事件并同样重算任务状态；
 - 修改已审核内容产生新版本：历史批准保留但不授权新内容（导出校验按 hash
   不匹配自然失效）；invalidate_for_new_version 仅供调用方在同事务联动取清单；
+- 陈旧性检查：scope 对象存在更新版本且仍 pending_review → 任务不得自动批准
+  （批准后修订的门禁不得被幂等 re-approve 绕回 approved）；更新版本已
+  rejected/approved 时不阻塞；
 - 阻断性 Finding 未消解 → 任务保持 pending_review；批准路径收尾时重算任务状态
   （maybe_approve_task：状态+记录双查，被驳回 ≠ 有效批准），条件不满足一律
   静默返回（不是错误）；
@@ -97,6 +100,13 @@ def maybe_approve_task(store, engine, task_id, actor) -> None:
         # 也不得计入"全部有效批准"（修改已审核内容的授权以对象当前状态为准）
         obj = store.get_object(oid, ver)
         if obj is None or obj.review_state != ReviewState.APPROVED:
+            return
+        # 陈旧性检查（评审修复 3）：该对象存在更新版本且仍待审核 → 任务不得自动
+        # 批准——scope 里的旧批准不授权修订后内容，"批准后修订，任务回待审核"
+        # 的门禁不得被幂等 re-approve 绕回 approved。更新版本已 rejected（修订线
+        # 死亡）或已 approved（修订获批）时不阻塞，本分支自然放行。
+        if any(v.version > ver and v.review_state == ReviewState.PENDING_REVIEW
+               for v in store.list_versions(oid)):
             return
         h = store.get_object_hash(oid, ver)
         if store.get_review(oid, ver, h, Decision.APPROVED) is None:
