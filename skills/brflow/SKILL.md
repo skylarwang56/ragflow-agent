@@ -14,7 +14,8 @@ description: 操作 Better Rag flow（BR flow）富媒体知识库建设工具�
 1. **Agent 不得自行批准**：`brflow review approve`/`resolve` 必须由人工（reviewer 身份）亲自执行，或人工明确指示并核对输出后执行；Agent 不得自选 reviewer 身份完成自我批准。
 2. 导出知识对象包（`brflow export package`）前，向用户复述将导出的任务、对象版本范围，经用户确认再执行。
 3. P0 一切内容为虚构演示（SIMULATED）；不使用真实业务资料。
-4. 不读取 API Key、OpenCode 凭据；不联网（P0 无任何网络调用）。
+4. **不得伪造或编造证据**：查询结果、审核记录、来源定位、配图引用均以工具真实输出为准；无法确定的信息如实说明，不把猜测写成已确认事实。
+5. 不读取 API Key、OpenCode 凭据；不联网（P0 无任何网络调用）。
 
 ## 常用命令
 

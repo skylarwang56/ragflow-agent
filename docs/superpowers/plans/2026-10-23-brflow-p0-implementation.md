@@ -4289,6 +4289,7 @@ def test_usage_doc_exists():
 3. `docs/业务数据与规程待确认.md`：按 spec §18 逐条列出（已确认行业背景；待确认五项），注明"不阻塞 P0 虚构数据开发"。
 
 - [x] **Step 6: README 追加链接**（仅追加一节，不动既有内容）
+  > ⚠️ **未执行**：根目录 README.md 为历史调研材料（untracked），按本轮纪律不触碰；入口改为 `docs/brflow-使用说明.md`。详见 `docs/brflow-交付说明.md` §4。
 
 ```markdown
 ## 开发中：Better Rag flow（BR flow）知识库建设 Agent
