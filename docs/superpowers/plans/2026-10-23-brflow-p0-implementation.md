@@ -3010,7 +3010,10 @@ def _execute_stages(store, engine, task_id, token, actor, fingerprint, adapters)
         doc = store.get_document(doc_id)
         def _do():
             parsed = _adapter("parse", adapters).parse(doc)
-            validate_references(parsed, existing_assets=set(), existing_sections=set())
+            # T8 修正后语义：空集=拒绝一切 asset_ref 引用（Review Focus #4）。
+            # 此处必须传入真实已注册资产引用集（由导入资产登记派生，如 {Path(a.rel_path).name for a in store.list_assets()}）；
+            # 引用不存在资产的载荷必须在任何草稿对象落库前被拒。
+            validate_references(parsed, existing_assets=known_asset_refs, existing_sections=known_section_ids)
             return parsed
         parsed, _ = timed(_do, store=store, task_id=task_id, stage="parse", adapter=_adapter("parse", adapters),
                           input_fingerprint=canonical_hash({"doc": doc_id, "sha": doc.payload_sha256}),

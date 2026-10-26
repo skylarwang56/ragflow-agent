@@ -8,7 +8,6 @@ import time
 from typing import Protocol, runtime_checkable
 
 from ..errors import ReferenceValidationError
-from ..hashing import canonical_hash
 from ..models.tasks import AdapterCall
 from ..storage import ids
 

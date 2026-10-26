@@ -50,8 +50,10 @@ def test_role_and_acl_both_required(registry):
         # alice 角色够（admin）但无 "blinded_real" 标签 → 默认拒绝（计划原稿用 ["blinded_sim"]，
         # 而 alice 恰持有该标签、双条件均通过无法构成拒绝场景，按测试意图最小修正）
         authorize(alice, roles=[Role.ADMIN], access_labels=["blinded_real"], what="受限对象")
-    # alice 有 blinded_sim → 通过；carol 即便角色够、标签不够也拒
+    # alice 有 blinded_sim → 通过；carol 角色不够（viewer）即便标签够也拒（双条件缺一即拒）
     assert authorize(alice, roles=[Role.ADMIN], access_labels=["general"], what="x") is True
+    with pytest.raises(PermissionDeniedError):
+        authorize(carol, roles=[Role.ADMIN], access_labels=["general"], what="普通对象")
 
 
 def test_config_hash_stable(registry):

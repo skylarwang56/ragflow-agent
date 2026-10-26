@@ -1,5 +1,3 @@
-import pytest
-
 from brflow.models.actor import ActorContext
 from brflow.models.enums import ObjectType, ReviewState, Role, TaskStatus
 from brflow.models.objects import ObjectVersion
