@@ -275,3 +275,59 @@ def test_reject_records_decision_and_flips_state(env_with_pending_task):
             "SELECT COUNT(*) FROM audit_events WHERE action='reject' AND entity_id=:o"),
             {"o": oid}).scalar()
     assert n == 1
+
+
+# ---- 评审修复 1：被驳回对象不得计入"全部有效批准"（spec §9.1/§11） ----
+
+def test_rejected_object_is_not_valid_approval_for_task(env_with_pending_task):
+    store, engine, registry, task = env_with_pending_task
+    bob = registry.actor("bob")
+    items = sorted(task.scope["object_versions"].items())
+    (x, ver), rest = items[0], items[1:]
+
+    approve(store, engine, bob, x, ver)
+    reject(store, engine, bob, x, ver, reason="复核后驳回（虚构）")
+    # 同 hash 的 approved 记录仍在，但对象当前状态是 rejected
+    assert store.get_review(x, ver, store.get_object_hash(x, ver), "approved") is not None
+    assert store.get_object(x, ver).review_state == ReviewState.REJECTED
+
+    # 批准其余全部对象：任务不得推进（被驳回 ≠ 有效批准）
+    for oid, v in rest:
+        approve(store, engine, bob, oid, v)
+    assert store.get_task(task.task_id).status == TaskStatus.PENDING_REVIEW
+
+    # 重开批准路径未被堵死：模拟重新提交审核后 re-approve 同版本 → 任务正常推进
+    store.update_review_state(x, ver, ReviewState.PENDING_REVIEW)
+    r_again = approve(store, engine, bob, x, ver)
+    assert store.get_object(x, ver).review_state == ReviewState.APPROVED
+    assert store.get_task(task.task_id).status == TaskStatus.APPROVED
+    # 三元组绑定不变：re-approve 命中同一条批准记录（幂等）
+    assert r_again.content_hash == store.get_object_hash(x, ver)
+
+
+# ---- 评审修复 2：reject 幂等，二次驳回不产生幻影记录 ----
+
+def test_reject_is_idempotent_no_phantom_record(env_with_pending_task):
+    store, engine, registry, task = env_with_pending_task
+    bob = registry.actor("bob")
+    oid, ver = sorted(task.scope["object_versions"].items())[0]
+
+    r1 = reject(store, engine, bob, oid, ver, reason="首次驳回（虚构）")
+    r2 = reject(store, engine, bob, oid, ver, reason="二次驳回（虚构）")
+    assert r1.review_id == r2.review_id  # 返回同一条落库记录，无幻影 review_id
+    stored = store.get_review(oid, ver, store.get_object_hash(oid, ver), "rejected")
+    assert stored is not None and stored.review_id == r1.review_id
+    assert store.get_object(oid, ver).review_state == ReviewState.REJECTED
+
+    with engine.connect() as conn:
+        rows = conn.execute(text(
+            "SELECT COUNT(*) FROM review_records WHERE object_id=:o AND decision='rejected'"),
+            {"o": oid}).scalar()
+        ev_reject = conn.execute(text(
+            "SELECT COUNT(*) FROM audit_events WHERE action='reject' AND entity_id=:o"),
+            {"o": oid}).scalar()
+        ev_idem = conn.execute(text(
+            "SELECT COUNT(*) FROM audit_events WHERE action='reject_idempotent' AND entity_id=:o"),
+            {"o": oid}).scalar()
+    assert rows == 1                                   # review_records 仍只有一行
+    assert ev_reject == 1 and ev_idem == 1             # 首次记 reject，重入记 reject_idempotent
