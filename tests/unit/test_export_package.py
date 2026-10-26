@@ -314,3 +314,64 @@ def test_package_crash_recovery_never_false_ready(env_approved_task):
     (root / other).write_bytes(b"broken")
     recover_pending(store, settings.exports_dir)
     assert store.get_snapshot(sid)["artifact_status"] == "failed"
+
+
+# ---- 评审修复：verify 窗口崩溃后，复用路径自愈（补状态推进与导出事件，恰一次） ----
+
+def _event_counts(engine, task_id: str) -> tuple[int, int]:
+    """(export_package 事件数, approved→exported 的 task_transition 事件数)。"""
+    with engine.connect() as conn:
+        n_pkg = conn.execute(text(
+            "SELECT COUNT(*) FROM audit_events WHERE action='export_package' "
+            "AND task_id=:t"), {"t": task_id}).scalar()
+        n_trans = conn.execute(text(
+            "SELECT COUNT(*) FROM audit_events WHERE action='task_transition' "
+            "AND entity_id=:t AND details LIKE '%\"from\": \"approved\"%' "
+            "AND details LIKE '%\"to\": \"exported\"%'"), {"t": task_id}).scalar()
+    return n_pkg, n_trans
+
+
+def test_crash_verify_window_self_heals_on_next_export(env_approved_task, monkeypatch):
+    """crash_after="verify"（全部文件已写、回读已过、事务B 前）崩溃 → recover 依
+    T13 契约只补 ready、不重放 on_ready → 任务停 approved、事件缺失；此后每次
+    幂等复用不得让缺口固化：首次后续导出必须补齐 approved→exported 推进与
+    export_package 事件（恰一次），再复用则无新增。"""
+    import brflow.export.package as pkg_mod
+
+    store, engine, settings, registry, task_id = env_approved_task
+    alice = registry.actor("alice")
+
+    # 1. 注入 verify 窗口崩溃（真实包内容 + 真实写路径，仅加 crash 注入点）
+    real_write = pkg_mod.write_artifact
+
+    def crashing_write(*args, **kwargs):
+        kwargs["crash_after"] = "verify"
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(pkg_mod, "write_artifact", crashing_write)
+    with pytest.raises(RuntimeError, match="注入"):
+        pkg_mod.export_package(store, engine, settings, alice, task_id)
+    monkeypatch.undo()
+
+    # 2. recover 补 ready（T13 契约：不重放 on_ready）→ 缺口存在
+    from brflow.export.files import recover_pending
+
+    recover_pending(store, settings.exports_dir)
+    snap = store.snapshots_for_task(task_id, "package")[0]
+    assert snap["artifact_status"] == "ready"
+    assert store.get_task(task_id).status == TaskStatus.APPROVED  # 任务未推进
+    assert _event_counts(engine, task_id) == (0, 0)               # 事件缺失
+
+    # 3. 复用路径自愈：reused=True + 任务 exported + 事件补齐（恰一次）
+    r2 = pkg_mod.export_package(store, engine, settings, alice, task_id)
+    assert r2["reused"] is True and r2["snapshot_id"] == snap["id"]
+    assert store.get_task(task_id).status == TaskStatus.EXPORTED
+    assert _event_counts(engine, task_id) == (1, 1)  # 与正常路径总数一致，不重复
+    assert _attempts(engine, task_id) == [("reused", snap["id"])]
+
+    # 4. 幂等稳定：再次导出无新增推进/事件
+    r3 = pkg_mod.export_package(store, engine, settings, alice, task_id)
+    assert r3["reused"] is True and r3["snapshot_id"] == snap["id"]
+    assert store.get_task(task_id).status == TaskStatus.EXPORTED
+    assert _event_counts(engine, task_id) == (1, 1)
+    assert _attempts(engine, task_id) == [("reused", snap["id"]), ("reused", snap["id"])]

@@ -19,7 +19,11 @@
    ready → manifest.json 对照 DB manifest_hash、其余文件逐个对照 manifest.files
    记录哈希 → 全部命中复用（attempt=reused）；任一缺失/不符 →
    ExportInconsistentError（Review Focus #5：不返回损坏内容、不覆盖历史导出物、
-   也不静默重写）；
+   也不静默重写）。复用命中后执行自愈（_heal_reuse，评审修复）：verify 窗口
+   崩溃（文件全写、回读已过、事务B 前）后 recover 依 T13 契约只补 ready、
+   不重放 on_ready，会留下"任务仍 approved、无导出事件"的缺口且复用永不触发
+   推进——故在复用路径补 approved→exported 推进与 export_package 事件（恰一次：
+   已 exported 不重复推进/记事件）；recover 本身保持"只补文件状态"职责不变；
 5. 审核边界（硬约束 4）：任务 exported 且请求范围（scope_override，缺省任务
    scope）与最近成功快照业务范围不同 → 自动 transition(exported→pending_review)
    （T7 转换表内）+ ExportInconsistentError("…回待审核…")；同范围新批次
@@ -196,6 +200,34 @@ def _back_to_pending_review(store, engine, task_id: str, actor) -> None:
                actor=actor.user_id, note="导出范围/内容变化，自动回待审核")
 
 
+def _heal_reuse(store, engine, task_id: str, actor, snap: dict) -> None:
+    """复用路径自愈（T15 评审修复）：crash_after="verify" 窗口（全部文件已写、
+    回读校验已过、事务B 前）崩溃后，recover_pending 依 T13 契约只补文件状态为
+    ready、不重放 on_ready——留下"快照 ready、任务仍 approved、无导出事件"的
+    缺口；此后每次导出都命中幂等复用，缺口不会自愈。此处在复用命中时补齐
+    approved→exported 推进与 export_package 审计事件（同事务，语义与正常路径
+    一致）；任务已 exported（或不在 approved）则不推进、不记事件——恰一次。
+    recover 本身不改：保持"只补文件状态"的职责边界，自愈由复用路径承担。"""
+    task = store.get_task(task_id)
+    if task is None or task.status != TaskStatus.APPROVED:
+        return
+    got = store.try_acquire_task(task_id, {"approved"}, None, to_status="approved")
+    if got is None:
+        return  # 并发下已由其他路径处理：以库内现状为准，不重复推进
+    _, token = got
+    manifest = snap["manifest"]
+    with engine.begin() as conn:
+        append_event(conn, actor=actor.user_id, action="export_package",
+                     entity_type="snapshot", entity_id=snap["id"], task_id=task_id,
+                     details={"path": f"{snap['id']}/manifest.json",
+                              "objects": len(manifest.get("objects", [])),
+                              "assets": len(manifest.get("assets", [])),
+                              "healed_replay": True})
+        transition_in_conn(conn, task_id, token, "approved", "exported",
+                           actor=actor.user_id,
+                           note="export package 成功（崩溃恢复后复用路径补记）")
+
+
 def export_package(store, engine, settings, actor, task_id: str,
                    scope_override: dict | None = None) -> dict:
     """导出知识对象包，返回 {"snapshot_id", "dir", "reused"}。
@@ -247,6 +279,7 @@ def _export(store, engine, settings, actor, task_id: str, task, scope_override) 
         if snap["business_hash"] != business_hash:
             continue
         _verify_package_files(snap, settings.exports_dir)
+        _heal_reuse(store, engine, task_id, actor, snap)
         store.insert_attempt(task_id, utc_now_iso(), actor.user_id, "reused", snap["id"], None)
         return {"snapshot_id": snap["id"],
                 "dir": settings.exports_dir / snap["artifact_root"],
