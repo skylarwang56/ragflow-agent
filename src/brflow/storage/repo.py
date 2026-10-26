@@ -495,6 +495,29 @@ class Store:
                 export_snapshots.c.id == snapshot_id).values(
                 artifact_status=status, error=error))
 
+    def update_snapshot_status_in_conn(self, conn, snapshot_id: str, status: str,
+                                       error: str | None = None) -> None:
+        """在调用方事务的 conn 上推进快照状态（文件协议事务B：ready+事件同事务）。"""
+        conn.execute(export_snapshots.update().where(
+            export_snapshots.c.id == snapshot_id).values(
+            artifact_status=status, error=error))
+
+    def update_snapshot_expected(self, snapshot_id: str, expected_sha256: str,
+                                 artifact_root: str) -> None:
+        """文件协议事务A 后半：登记预期哈希与相对 exports_dir 的唯一子目录。"""
+        with self.engine.begin() as conn:
+            conn.execute(export_snapshots.update().where(
+                export_snapshots.c.id == snapshot_id).values(
+                expected_sha256=expected_sha256, artifact_root=artifact_root))
+
+    def pending_preparing_snapshots(self) -> list[dict]:
+        """全部 artifact_status='preparing' 的快照（recover_pending 恢复入口）。"""
+        with self.engine.connect() as conn:
+            rows = conn.execute(export_snapshots.select().where(
+                export_snapshots.c.artifact_status == "preparing").order_by(
+                export_snapshots.c.ts, export_snapshots.c.id)).mappings().all()
+        return [dict(r) for r in rows]
+
     def insert_attempt(self, task_id: str, ts: str, operator: str, outcome: str,
                        snapshot_id: str | None, error: str | None) -> None:
         with self.engine.begin() as conn:
