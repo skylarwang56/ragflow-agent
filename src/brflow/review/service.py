@@ -11,7 +11,9 @@
 - 阻断性 Finding 未消解 → 任务保持 pending_review；批准路径收尾时重算任务状态
   （maybe_approve_task：状态+记录双查，被驳回 ≠ 有效批准），条件不满足一律
   静默返回（不是错误）；
-- resolve ≠ 批准：只更新 finding，绝不触发任务状态重算；
+- resolve ≠ 批准：只更新 finding，绝不触发任务状态重算；消解前校验 finding
+  主体资源可见性（asset/object/flow → 资源标签，默认拒绝；draft 配对不落库
+  无资源可核，显式放行），更新决议与审计事件同事务；
 - reject 幂等：同三元组二次驳回回读既有记录返回（记 reject_idempotent 事件，
   details 保留本轮理由）并对账对象状态（重批后再驳回生效），
   幻影 review_id 与重复 reject 事件不会产生；
@@ -19,7 +21,8 @@
 """
 from ..audit.service import append_event
 from ..auth.service import ensure_visible, require_role
-from ..errors import StateTransitionError, VersionNotApprovedError
+from ..errors import (BrflowError, PermissionDeniedError, StateTransitionError,
+                      VersionNotApprovedError)
 from ..models.enums import (Decision, FindingResolution, FindingSeverity,
                             ReviewState, Role, TaskStatus)
 from ..models.review import ReviewRecord
@@ -167,20 +170,62 @@ def reject(store, engine, actor, obj_id: str, version: int, reason: str) -> Revi
     return record
 
 
+def _ensure_finding_subject_visible(store, actor, finding) -> None:
+    """finding 主体资源可见性（R5 修复，默认拒绝）：主体解析到已登记资源且资源
+    标签对操作者不可见时，拒绝消解——不更新任何状态。
+
+    - asset → 资产 access_labels；object/flow → 对象版本 access_labels
+      （finding 未带版本时取最新版本）；主体资源不存在 → 指名拒绝；
+    - draft 主体（run_checks 的 draft[i]~draft[j] 配对）不落库、无资源标签可核，
+      资源级 ACL 不适用，显式放行（findings 清单本身的 ACL 属已披露遗留）；
+    - 其余未知主体类型的可见性无法核实 → 默认拒绝。
+    """
+    if finding.subject_type == "draft":
+        return
+    if finding.subject_type == "asset":
+        asset = store.get_asset(finding.subject_id)
+        if asset is None:
+            raise PermissionDeniedError(
+                f"发现主体资产不存在，默认拒绝消解：{finding.subject_id}")
+        ensure_visible(actor, asset.access_labels, f"发现主体资产 {finding.subject_id}")
+        return
+    if finding.subject_type in ("object", "flow"):
+        obj = (store.get_object(finding.subject_id, finding.subject_version)
+               if finding.subject_version is not None
+               else store.latest_versions([finding.subject_id]).get(finding.subject_id))
+        if obj is None:
+            raise PermissionDeniedError(
+                f"发现主体对象不存在，默认拒绝消解：{finding.subject_id}")
+        ensure_visible(actor, obj.access_labels,
+                       f"发现主体对象 {finding.subject_id} v{obj.version}")
+        return
+    raise PermissionDeniedError(
+        f"发现主体类型未知，可见性无法核实，默认拒绝消解："
+        f"{finding.subject_type}:{finding.subject_id}")
+
+
 def resolve(store, engine, actor, finding_id: str, resolution: FindingResolution,
             note: str = "") -> None:
     """消解一条 finding（escalate/keep_both/reject_draft）。
 
     明确：resolve 不是批准——只更新 finding 的决议/时间/操作者并追加事件，
     不触发任务状态重算（任务推进只发生在批准路径的 maybe_approve_task）。
+    R5 修复次序：先查角色 → 校验决议取值 → 查 finding（不存在指名拒绝）→
+    主体资源可见性（默认拒绝）→ 全部通过后才在同一事务内更新决议 + 追加事件；
+    权限不足不产生任何写入。
     """
     _require_reviewer(actor)
     if resolution not in _RESOLVABLE:
         raise StateTransitionError(
             f"resolve 不接受 {resolution.value}：resolved_by_revision 仅在修订后由系统置位，"
             "open 表示未消解")
-    store.resolve_finding(finding_id, resolution, actor.user_id, utc_now_iso())
+    finding = store.get_finding(finding_id)
+    if finding is None:
+        raise BrflowError(f"发现不存在：{finding_id}")
+    _ensure_finding_subject_visible(store, actor, finding)
     with engine.begin() as conn:
+        store.resolve_finding_in_conn(conn, finding_id, resolution,
+                                      actor.user_id, utc_now_iso())
         append_event(conn, actor=actor.user_id, action="finding_resolved",
                      entity_type="finding", entity_id=finding_id,
                      details={"resolution": resolution.value, "note": note})
