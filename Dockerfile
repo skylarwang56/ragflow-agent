@@ -13,7 +13,10 @@ WORKDIR /app
 COPY pyproject.toml ./
 COPY src/ ./src/
 
-RUN pip install --no-cache-dir .
+# 依赖源可在构建时覆盖（网络受限环境用国内镜像，如
+# --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple）
+ARG PIP_INDEX_URL=https://pypi.org/simple
+RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" .
 
 # 数据根目录：SQLite 库/资产/导出/日志/身份配置统一落 /data，运行时挂卷持久化
 ENV BRFLOW_DATA_ROOT=/data

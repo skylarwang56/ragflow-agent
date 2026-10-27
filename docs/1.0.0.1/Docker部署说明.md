@@ -10,6 +10,7 @@ docker build -t better-rag-agent:1.0.0.1 .
 
 - 基础镜像 `python:3.12-slim`，安装项目包（`brflow-agent==1.0.0.1`）及其依赖（pydantic/SQLAlchemy/Alembic）。
 - 非 root 用户 `brflow` 运行；构建在联网环境执行（安装依赖需要），运行时完全离线。
+- 网络受限的构建环境可用 `--build-arg PIP_INDEX_URL=<镜像源>` 覆盖依赖源（默认官方 PyPI），例如 `https://pypi.tuna.tsinghua.edu.cn/simple`；基础镜像同理可从国内 registry 镜像拉取后打标签 `python:3.12-slim`。
 
 ## 2. 数据卷与环境变量
 
