@@ -4,8 +4,10 @@
 1. 角色=reviewer/admin；任务状态 ∈ {approved, exported}（否则 BlockedByFindingsError）；
 2. 组装业务清单 business：范围对象（id/version/hash，哈希取库中 content_hash 列，
    不经 object_content_payload 重算——避开 hashing.py 的 MISSING 哨兵路径）+
-   流程关系集哈希 + 资产清单 + 批准记录 + 权限配置哈希（identities 文件
-   canonical_hash）+ 模型/提示词/适配器版本（任务 config_snapshot）+ 代码版本；
+   流程关系集哈希（关系范围从各流程对象在导出范围内的版本派生，不读任务 scope
+   的陈旧关系记录；范围内流程无关系行即拒绝，R3）+ 资产清单 + 批准记录 +
+   权限配置哈希（identities 文件 canonical_hash）+ 模型/提示词/适配器版本
+   （任务 config_snapshot）+ 代码版本；
    business_hash = canonical_hash(business)——剔除 ts/operator/id/prev；
    files（各文件哈希）同样不参与：report.html 含操作者视角，files 入 business
    会破坏"同内容跨操作者可复用"的幂等语义；
@@ -53,7 +55,7 @@ from ..errors import (ArtifactError, BlockedByFindingsError, BrflowError,
                       ExportInconsistentError, StateTransitionError)
 from ..hashing import canonical_hash, canonical_json, sha256_hex
 from ..models.enums import (Decision, FindingResolution, FindingSeverity,
-                            ReviewState, Role, TaskStatus)
+                            ObjectType, ReviewState, Role, TaskStatus)
 from ..pipeline.state_machine import transition_in_conn
 from ..storage import ids
 from ..util import utc_now_iso
@@ -90,9 +92,16 @@ def _requested_scope(task, scope_override: dict | None) -> dict[str, int]:
 
 
 def _build_business(store, settings, task, scope_versions: dict[str, int]) -> dict:
-    """业务清单（business_hash 的输入）：剔除 ts/operator/id/prev/files。"""
+    """业务清单（business_hash 的输入）：剔除 ts/operator/id/prev/files。
+
+    关系范围（R3 修复）：每个流程对象的关系从该对象在导出范围内的版本派生
+    （get_flow_relations(oid, 该对象版本)），不读 task.scope['relations'] 的运行时
+    陈旧记录——保证包内"关系版本 = 对象版本"；范围内流程没有任何关系行 →
+    ExportInconsistentError（先于任何落库拒绝）。
+    """
     objects = []
     assets_index: dict[str, dict] = {}
+    relation_scope: dict[str, int] = {}
     for oid in sorted(scope_versions):
         ver = scope_versions[oid]
         obj = store.get_object(oid, ver)
@@ -105,10 +114,15 @@ def _build_business(store, settings, task, scope_versions: dict[str, int]) -> di
             if a is not None:
                 assets_index[a.asset_id] = {"asset_id": a.asset_id, "sha256": a.sha256,
                                             "rel_path": a.rel_path}
-    relation_scope = {fid: int(v) for fid, v in task.scope.get("relations", {}).items()}
+        if obj is not None and obj.otype == ObjectType.PROCESS:
+            relation_scope[oid] = ver
     relations = {}
     for fid in sorted(relation_scope):
         rels = store.get_flow_relations(fid, relation_scope[fid])
+        if not rels:
+            raise ExportInconsistentError(
+                f"流程关系缺失：流程 {fid} v{relation_scope[fid]} 在范围内没有任何"
+                "步骤关系行，对象与关系无法组成一致闭包，拒绝导出")
         relations[fid] = {"flow_version": relation_scope[fid],
                           "steps_hash": canonical_hash([r.model_dump() for r in rels])}
     approvals = []
