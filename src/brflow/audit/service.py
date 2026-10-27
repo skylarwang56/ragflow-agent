@@ -18,7 +18,11 @@ _PAYLOAD_FIELDS = ("event_id", "ts", "actor", "action", "entity_type", "entity_i
                    "entity_version", "content_hash", "task_id", "details", "prev_hash")
 
 # prev_hash 唯一冲突后的尝试上限（含首次）：实测并发下一次重试即收敛，
-# 上限只是防御性边界——SQLite 默认 busy 等待 + 语句级中止保证事务仍有效
+# 上限只是防御性边界——SQLite 默认 busy 等待 + 语句级中止保证事务仍有效。
+# 重试收敛的前提（评审后加固注记，评审 APPROVE 建议钉住）：当前库为默认
+# 回滚日志（非 WAL）模式，重试中的链头重读必见最新已提交链头；若启用 WAL
+# （事务内快照读），同事务重读可能仍见旧快照、重试恒冲突——启用 WAL 前必须
+# 重新验证本重试路径（tests/unit/test_fix_wp2.py 的耗尽/非 prev_hash 边界用例）。
 _MAX_APPEND_ATTEMPTS = 3
 
 

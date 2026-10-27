@@ -18,6 +18,7 @@
 
 - T14 评审裁决 b：`export report` 当前按任务输出 findings，**未按查看者资源 ACL 过滤**；有 viewer 角色即可看到任务全部发现（对象级内容仍按 ACL 过滤，`test_report_filters_objects_beyond_acl` 覆盖对象部分）。
 - 决策项：findings 的 evidence 是否需要资源级过滤（可能与"审核透明度"冲突），P1 决策。
+- R5 补记（2026-10-27）：draft 配对类 finding（VERSION_CONFLICT/DUPLICATE_CANDIDATE，主体 `draft[i]~draft[j]` 不落库、无资源标签可核）的 evidence 标题对受限身份可见——属本条 findings 读取侧 ACL 决策范围，P1 与 findings 过滤一并处理（写路径已由 R5 默认拒绝收口，见 `review/service.py`）。
 
 ### 1.3 验收案例映射的两处说明
 
@@ -31,7 +32,7 @@
 
 ### 1.5 修订获批后的导出 scope 语义（R7 已取代 v1 出货边界）与 ingest 卫生（P1）
 
-- **R7 联动（2026-10-27 落地，取代 T17 的 v1 出货边界）**：批准修订版本时，若 pending_review 任务的 scope 含同对象更旧版本（rejected/needs_context/approved 均可），自动将该条目替换为获批版本（CAS 条件写 + `scope_replaced` 审计事件，old/new 可追溯），随后按新 scope 重算任务状态——reject→edit→approve→export 与补上下文（needs_context）修订闭环均可达 approved，不再按废弃的 v1 出货。控制点是人工对新版本的批准（AGENTS.md §3），无独立调范围入口；幂等（scope 已是同/新版本不重复替换/记事件）；历史版本与 flow_steps 关系锁定不回改（流程仍钉住旧步骤版本）。代码：`src/brflow/review/service.py` `_replace_scope_on_revision_approval`、`src/brflow/storage/repo.py` `replace_scope_entry_in_conn`；测试 `tests/unit/test_fix_wp3.py`。
+- **R7 联动（2026-10-27 落地，取代 T17 的 v1 出货边界）**：批准修订版本时，若 pending_review 任务的 scope 含同对象更旧版本（rejected/needs_context/approved 均可），自动将该条目替换为获批版本（CAS 条件写 + `scope_replaced` 审计事件，old/new 可追溯），随后按新 scope 重算任务状态——reject→edit→approve→export 与补上下文（needs_context）修订闭环均可达 approved，不再按废弃的 v1 出货。CAS 3 次未命中（并发窗口下任务已非 pending_review 或 scope 已变）则静默放弃，由后续批准的幂等回放再收敛。控制点是人工对新版本的批准（AGENTS.md §3），无独立调范围入口；幂等（scope 已是同/新版本不重复替换/记事件）；历史版本与 flow_steps 关系锁定不回改（流程仍钉住旧步骤版本）。代码：`src/brflow/review/service.py` `_replace_scope_on_revision_approval`、`src/brflow/storage/repo.py` `replace_scope_entry_in_conn`；测试 `tests/unit/test_fix_wp3.py`。
 - **导出闭包校验 P1 待办**：流程对象经 R7 替换到 v2 后，其 flow_steps 仍锁定步骤 v1（历史版本保留、关系锁定是评审确认的正确语义）——但"包内是否必须包含被引用的步骤版本"（闭包校验）尚未实现；P0 依赖审核者按需以 scope_override 带齐版本。
 - ingest 的 `asset_ref` 未净化、资产 `rel_path` 允许绝对路径（P1 卫生项）：P0 输入为受控样例，未做路径规范化/白名单校验。
 

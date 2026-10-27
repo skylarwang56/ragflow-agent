@@ -21,7 +21,7 @@ from sqlalchemy import text
 
 from brflow.adapters.fake.adapters import FakeParser
 from brflow.auth.service import load_identities
-from brflow.errors import ReferenceValidationError
+from brflow.errors import ExportInconsistentError, ReferenceValidationError
 from brflow.export.package import export_package
 from brflow.hashing import canonical_hash, object_content_payload, sha256_hex
 from brflow.models.documents import ImportedDocument
@@ -238,3 +238,29 @@ def test_export_override_locks_relation_version_to_exported_process(env):
     # manifest 的关系范围同步为派生版本（与对象版本一致）
     manifest = store.get_snapshot(exported["snapshot_id"])["manifest"]
     assert manifest["scope"]["relations"][flow.object_id] == 2
+
+
+def test_export_rejects_zero_relation_process_before_any_persist(env):
+    """R3 收尾锚点：范围内流程对象没有任何步骤关系行 → _build_business 于写快照
+    前拒绝（ExportInconsistentError）——export_snapshots 0 行、导出目录无包文件
+    落盘，仅留 failed attempt 痕迹。"""
+    store, engine, settings, registry = env
+    bob = registry.actor("bob")
+    version = ObjectVersion(object_id=ids.new_object_id(), version=1,
+                            otype=ObjectType.PROCESS, title="零关系流程（虚构）",
+                            body="没有任何步骤关系行的流程对象（测试用）。",
+                            access_labels=["general"], review_state=ReviewState.APPROVED,
+                            created_in_task="task_r3_zero_rel")
+    store.insert_object(version, canonical_hash(object_content_payload(version, {})))
+    store.create_task(BuildTask(
+        task_id="task_r3_zero_rel", status=TaskStatus.APPROVED, created_by="alice",
+        document_ids=[],
+        scope={"object_versions": {version.object_id: 1},
+               "relations": {version.object_id: 1}}))
+    with pytest.raises(ExportInconsistentError, match="没有任何步骤关系行"):
+        export_package(store, engine, settings, bob, "task_r3_zero_rel")
+    # 写快照前拒绝：零快照行、无包文件落盘
+    assert store.snapshots_for_task("task_r3_zero_rel", "package") == []
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM export_snapshots")).scalar() == 0
+    assert not settings.exports_dir.exists() or not any(settings.exports_dir.iterdir())

@@ -54,7 +54,9 @@ def _replace_scope_on_revision_approval(store, engine, actor, obj_id: str,
     与 scope_replaced 审计事件同一事务；CAS 未命中（并发已替换/状态漂移）→
     重读现状有界重试，scope 已是同/新版本则幂等跳过、不重复记事件。重算
     （maybe_approve_task）在本联动之后执行，天然按替换后的新 scope 判定；
-    历史版本与 flow_steps 关系锁定不回改。
+    历史版本与 flow_steps 关系锁定不回改。CAS 3 次均未命中（并发窗口下任务
+    已非 pending_review 或 scope 已变）→ 静默放弃联动，以库内现状为准，靠
+    approve 幂等回放（同版本重批路径同样挂本联动）再收敛。
     """
     if not task_id:
         return

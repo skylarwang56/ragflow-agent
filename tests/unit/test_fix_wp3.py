@@ -203,3 +203,37 @@ def test_flow_revision_replacement_syncs_relations_entry(env):
     assert after.scope["object_versions"][flow.object_id] == 2
     # relations 元数据条目同步（导出侧关系自 R3 起从 DB 派生，此为一致性冗余）
     assert after.scope["relations"][flow.object_id] == 2
+
+
+# ---- R7 回归锚点：scope 替换不触碰 flow_steps v1 行 ----
+
+def test_scope_replacement_leaves_flow_steps_v1_rows_untouched(env):
+    """流程对象经 R7 替换到 v2 前后，flow v1 的 flow_steps 行逐行不变——
+    历史版本与关系锁定不被联动改写（评审语义的回归锚点）。"""
+    store, engine, _, registry = env
+    bob = registry.actor("bob")
+    task = _build_task(store, engine, registry, task_id="task_wp3_lock")
+    flow = next(o for o in _scope_objects(store, task) if o.otype == ObjectType.PROCESS)
+    for o in _scope_objects(store, task):
+        if o.object_id != flow.object_id:
+            approve(store, engine, bob, o.object_id, o.version)
+    revised = edit_draft(store, engine, bob, flow.object_id, 1,
+                         title="流程标题修订（虚构）", reason="review")
+    with engine.connect() as conn:
+        rows_before = conn.execute(text(
+            "SELECT flow_object_id, flow_version, step_object_id, step_version, "
+            "position, conditions FROM flow_steps WHERE flow_object_id=:f "
+            "ORDER BY position, rowid"), {"f": flow.object_id}).mappings().all()
+    approve(store, engine, bob, revised.object_id, revised.version)
+    # 联动确实发生（锚点有意义的前提）：scope 已指向 v2
+    after = store.get_task(task.task_id)
+    assert after.scope["object_versions"][flow.object_id] == 2
+    with engine.connect() as conn:
+        rows_after = conn.execute(text(
+            "SELECT flow_object_id, flow_version, step_object_id, step_version, "
+            "position, conditions FROM flow_steps WHERE flow_object_id=:f "
+            "ORDER BY position, rowid"), {"f": flow.object_id}).mappings().all()
+    assert [tuple(r) for r in rows_before] == [tuple(r) for r in rows_after]
+    # v1 行仍在（历史版本保留）；查询含 v2 行（edit_draft 复制），全表逐行不变
+    v1_rows = [r for r in rows_before if r["flow_version"] == 1]
+    assert v1_rows, "前提失效：flow v1 应有步骤关系行"

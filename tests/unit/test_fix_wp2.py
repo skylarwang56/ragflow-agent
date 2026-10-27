@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import event, text
+from sqlalchemy.exc import IntegrityError
 
 from brflow.audit.service import AuditVerifier, append_event
 from brflow.auth.service import load_identities
@@ -38,6 +39,7 @@ from brflow.review.service import approve, resolve
 from brflow.storage.db import make_engine
 from brflow.storage.repo import Store
 from brflow.storage.schema import upgrade_to_head
+from brflow.storage.tables import audit_events
 
 ROOT = Path(__file__).resolve().parents[2]
 DEMO = ROOT / "examples/demo/parse_result_manual.json"
@@ -137,6 +139,75 @@ def test_audit_chain_survives_50_sequential_appends(env):
                          entity_id=f"e{i}", details={"i": i})
     problems = AuditVerifier.verify(engine)
     assert problems == []
+
+
+def test_append_retry_exhaustion_rolls_back_caller_transaction(env):
+    """重试耗尽（评审后加固）：prev_hash 持续冲突 → 抛最后一次 IntegrityError，
+    调用方事务整体回滚——业务行与审计事件均不落库，不产生"业务成功而审计缺失"
+    的提交。冲突构造：先正常落一条种子事件，再插入幻影行（seq=0，不影响链头
+    读取）占用种子事件 hash 的 prev 槽位——此后每次尝试读到的 prev 都指向已
+    被占用的槽位 → 3 次尝试全冲突。"""
+    store, engine, _, _ = env
+    with engine.begin() as conn:
+        append_event(conn, actor="alice", action="wp2_seed",
+                     entity_type="test", entity_id="e_seed")
+        head_hash = conn.execute(text(
+            "SELECT hash FROM audit_events ORDER BY seq DESC LIMIT 1")).scalar()
+        conn.execute(audit_events.insert().values(
+            seq=0, event_id="evt_phantom_slot", ts="2026-01-01T00:00:00Z",
+            actor="phantom", action="occupy_slot", entity_type="test", entity_id="slot",
+            details={}, prev_hash=head_hash, hash="h_phantom_slot"))
+    with pytest.raises(IntegrityError) as exc_info:
+        with engine.begin() as conn:
+            # 同事务的业务写入（回滚后必须随之消失）
+            conn.exec_driver_sql(
+                "CREATE TABLE wp2_business_side (id INTEGER PRIMARY KEY, tag TEXT)")
+            conn.exec_driver_sql(
+                "INSERT INTO wp2_business_side (tag) VALUES ('biz_row')")
+            append_event(conn, actor="alice", action="wp2_exhaust",
+                         entity_type="test", entity_id="e_exhaust")
+    assert "audit_events.prev_hash" in str(exc_info.value)
+    with engine.connect() as conn:
+        # 业务行随审计失败整体回滚（pysqlite legacy 下 DDL 走 autocommit，
+        # 回滚粒度是事务内的 INSERT 行，表壳会留下——断言行数为 0）
+        exists = conn.execute(text(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='wp2_business_side'")).scalar()
+        n_biz = (conn.execute(text("SELECT COUNT(*) FROM wp2_business_side")).scalar()
+                 if exists else 0)
+        # 事件未落库（幻影槽位行除外）
+        n_event = conn.execute(text(
+            "SELECT COUNT(*) FROM audit_events WHERE entity_id='e_exhaust'")).scalar()
+    assert n_biz == 0, "调用方事务的业务写入未回滚"
+    assert n_event == 0, "冲突事件不应有任何一次尝试落库"
+
+
+def test_non_prev_hash_unique_conflict_raises_without_retry(env, monkeypatch):
+    """非 prev_hash 唯一冲突（评审后加固）：伪造 event_id 撞唯一约束 → 原样上抛，
+    不进入重试（首试即抛，不重读链头重插）。"""
+    store, engine, _, _ = env
+    import brflow.audit.service as audit_service
+
+    ids_calls = {"n": 0}
+
+    def constant_id():
+        ids_calls["n"] += 1
+        return "evt_fixed_wp2"
+
+    monkeypatch.setattr(audit_service.ids, "new_event_id", constant_id)
+    with engine.begin() as conn:
+        append_event(conn, actor="alice", action="wp2_fixed_id",
+                     entity_type="test", entity_id="e_first")
+    with pytest.raises(IntegrityError, match="audit_events.event_id"):
+        with engine.begin() as conn:
+            append_event(conn, actor="alice", action="wp2_fixed_id",
+                         entity_type="test", entity_id="e_second")
+    # 首试即上抛的证据：第二次调用只构造了 1 个 event_id（进入重试会构造 3 个）
+    assert ids_calls["n"] == 2
+    # 冲突调用整体回滚：第二条事件不存在
+    with engine.connect() as conn:
+        n = conn.execute(text(
+            "SELECT COUNT(*) FROM audit_events WHERE entity_id='e_second'")).scalar()
+    assert n == 0
 
 
 # ---- R5：resolve 消解前校验主体资源可见性 ----
