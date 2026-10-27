@@ -2,6 +2,12 @@
 
 Revision ID: 0001
 Revises:
+
+Schema 变更记录（同文件修订先例：T11 stage_results 列）：
+- R4（2026-10）：audit_events.prev_hash 唯一约束（定义见 storage/tables.py，
+  本迁移经 metadata.create_all 生效）——合法链中每个 hash 只能作为 prev 出现
+  一次，并发第二个追加必然 IntegrityError，由 append_event 同事务重读链头重试；
+  跨连接/跨进程断链不可再发生。P0 无已部署库（测试每次建新库），无升级负担。
 """
 from alembic import op
 

@@ -4,6 +4,7 @@
 不记录 raw prompt/output：details 只放调用方显式给出的结构化摘要。
 """
 import sqlalchemy as sa
+from sqlalchemy.exc import IntegrityError
 
 from ..hashing import canonical_hash
 from ..storage import ids
@@ -16,6 +17,10 @@ GENESIS = "GENESIS"
 _PAYLOAD_FIELDS = ("event_id", "ts", "actor", "action", "entity_type", "entity_id",
                    "entity_version", "content_hash", "task_id", "details", "prev_hash")
 
+# prev_hash 唯一冲突后的尝试上限（含首次）：实测并发下一次重试即收敛，
+# 上限只是防御性边界——SQLite 默认 busy 等待 + 语句级中止保证事务仍有效
+_MAX_APPEND_ATTEMPTS = 3
+
 
 def append_event(conn, *, actor, action, entity_type, entity_id,
                  entity_version=None, content_hash=None, task_id=None, details=None) -> str:
@@ -25,20 +30,35 @@ def append_event(conn, *, actor, action, entity_type, entity_id,
     用表式 insert（而非 text()）：details 走 JSON 类型绑定——pysqlite 的 text()
     无法绑定 dict 参数（实测 ProgrammingError），且 JSON 类型保证 details 以
     dict 回读，verify 重算才能与写入侧一致。
+
+    并发保护（R4 修复，实测脚本验证过的行为依赖）：prev_hash 唯一约束保证合法
+    链中每个 hash 只能作为 prev 出现一次——两个连接读到同一链头后先后 INSERT，
+    后者必然 IntegrityError；SQLite 唯一冲突是语句级中止（外层事务保持有效，
+    先前语句的变更保留），故在同一 conn 同一事务内重读链头、重算 hash 重试
+    （有界）。跨连接、跨进程安全，不引入进程内锁。重试耗尽 → 原样抛出最后一
+    次冲突：调用方事务整体回滚，不产生"业务写入成功而审计事件缺失"的提交。
     """
-    row = conn.execute(sa.text(
-        "SELECT hash FROM audit_events ORDER BY seq DESC LIMIT 1")).first()
-    prev_hash = row[0] if row else GENESIS
-    event_id = ids.new_event_id()
-    payload = {
-        "event_id": event_id, "ts": utc_now_iso(), "actor": actor, "action": action,
-        "entity_type": entity_type, "entity_id": entity_id,
-        "entity_version": entity_version, "content_hash": content_hash,
-        "task_id": task_id, "details": details or {},
-        "prev_hash": prev_hash,
-    }
-    conn.execute(audit_events.insert().values(**payload, hash=canonical_hash(payload)))
-    return event_id
+    last_conflict: IntegrityError | None = None
+    for _ in range(_MAX_APPEND_ATTEMPTS):
+        row = conn.execute(sa.text(
+            "SELECT hash FROM audit_events ORDER BY seq DESC LIMIT 1")).first()
+        prev_hash = row[0] if row else GENESIS
+        event_id = ids.new_event_id()
+        payload = {
+            "event_id": event_id, "ts": utc_now_iso(), "actor": actor, "action": action,
+            "entity_type": entity_type, "entity_id": entity_id,
+            "entity_version": entity_version, "content_hash": content_hash,
+            "task_id": task_id, "details": details or {},
+            "prev_hash": prev_hash,
+        }
+        try:
+            conn.execute(audit_events.insert().values(**payload, hash=canonical_hash(payload)))
+            return event_id
+        except IntegrityError as exc:
+            if "audit_events.prev_hash" not in str(exc):
+                raise  # 其余唯一冲突（如 event_id 撞名）不属于链并发，原样上抛
+            last_conflict = exc
+    raise last_conflict  # type: ignore[misc]
 
 
 class AuditVerifier:

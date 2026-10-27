@@ -39,15 +39,17 @@ def test_tamper_detected(engine):
 
 def test_verify_detects_broken_link_from_manual_insert(engine):
     # 追加-only 触发器下无法 UPDATE/DELETE，但"追加"(INSERT) 本身合法——
-    # 哈希链的价值必须覆盖伪造追加行：本行 prev_hash 故意断链（假装从 GENESIS 开始），
-    # 且自身 hash 计算正确（更隐蔽的攻击），verify 必须报告该 seq 断链。
+    # 哈希链的价值必须覆盖伪造追加行：本行 prev_hash 指向从未存在的假头
+    # （R4 起 prev_hash 唯一约束会直接拦截"重复同一真实 prev"的伪造，
+    # 故用不冲突的假值保持本用例的检测语义），且自身 hash 计算正确（更隐蔽
+    # 的攻击），verify 必须报告该 seq 断链。
     with engine.begin() as conn:
         append_event(conn, actor="alice", action="task_create", entity_type="task", entity_id="t1")
     forged = {
         "event_id": "evt_forged", "ts": "2026-01-01T00:00:00Z", "actor": "mallory",
         "action": "forge", "entity_type": "task", "entity_id": "t1",
         "entity_version": None, "content_hash": None, "task_id": None,
-        "details": {}, "prev_hash": "GENESIS",
+        "details": {}, "prev_hash": "FORGED_FAKE_HEAD",
     }
     with engine.begin() as conn:
         conn.execute(audit_events.insert().values(**forged, hash=canonical_hash(forged)))

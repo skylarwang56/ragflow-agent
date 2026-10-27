@@ -137,14 +137,16 @@ def test_audit_chain_check_ok_counts_events(engine):
 
 def test_audit_chain_check_names_forged_seq(engine):
     """追加-only 触发器只拒 UPDATE/DELETE；伪造合法 INSERT（自身 hash 正确、
-    prev_hash 假装从 GENESIS 重开）是真实威胁面，必须检出并指名 seq。"""
+    prev_hash 指向从未存在的假头）是真实威胁面，必须检出并指名 seq。
+    （R4 起 prev_hash 唯一约束会写入时直接拦截"重复同一真实 prev"的伪造，
+    故本用例用不冲突的假 prev 保持链校验的检测语义。）"""
     with engine.begin() as conn:
         append_event(conn, actor="alice", action="task_create",
                      entity_type="task", entity_id="t1")
     forged = {"event_id": "evt_forged", "ts": "2026-01-01T00:00:00Z", "actor": "mallory",
               "action": "forge", "entity_type": "task", "entity_id": "t1",
               "entity_version": None, "content_hash": None, "task_id": None,
-              "details": {}, "prev_hash": "GENESIS"}
+              "details": {}, "prev_hash": "FORGED_FAKE_HEAD"}
     with engine.begin() as conn:
         conn.execute(audit_events.insert().values(**forged, hash=canonical_hash(forged)))
     with engine.connect() as conn:
@@ -213,7 +215,8 @@ def test_doctor_detects_broken_audit_chain(settings):
     forged = {"event_id": "evt_forged_doc", "ts": "2026-01-01T00:00:00Z",
               "actor": "mallory", "action": "forge", "entity_type": "task",
               "entity_id": "t1", "entity_version": None, "content_hash": None,
-              "task_id": None, "details": {}, "prev_hash": "GENESIS"}
+              "task_id": None, "details": {}, "prev_hash": "FORGED_FAKE_HEAD"}
+    # R4 起 prev_hash 唯一约束拦截"重复真实 prev"的伪造，假头保持检测语义
     with engine.begin() as conn:
         conn.execute(audit_events.insert().values(**forged, hash=canonical_hash(forged)))
     engine.dispose()

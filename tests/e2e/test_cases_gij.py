@@ -228,12 +228,13 @@ def test_case_j_audit_tamper_detected_and_doctor(tmp_path):
     r = run_cli(["doctor"], cwd=tmp_path)
     assert r.returncode == 0, r.stderr
     assert "总体" in r.stdout
-    # 手工插断链行：伪造"从 GENESIS 重开"的合法 INSERT（自身 hash 正确，更隐蔽）
+    # 手工插断链行：伪造 prev 指向从未存在假头的合法 INSERT（自身 hash 正确，更隐蔽；
+    # R4 起 prev_hash 唯一约束已拦截"重复真实 prev"的伪造，用假头保持本用例检测语义）
     forged = {
         "event_id": "evt_forged_j", "ts": "2026-01-01T00:00:00Z", "actor": "mallory",
         "action": "forge", "entity_type": "task", "entity_id": "task_forge",
         "entity_version": None, "content_hash": None, "task_id": None,
-        "details": "{}", "prev_hash": "GENESIS",
+        "details": "{}", "prev_hash": "FORGED_FAKE_HEAD",
     }
     payload = {**forged, "details": {}}  # 校验器经 JSON 类型把 '{}' 读回 {}，哈希须按此算
     con = sqlite3.connect(_db_file(tmp_path))

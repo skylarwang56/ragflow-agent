@@ -135,7 +135,9 @@ audit_events = Table(
     Column("content_hash", String, nullable=True),
     Column("task_id", String, nullable=True),
     Column("details", JSON, nullable=False, default=dict),
-    Column("prev_hash", String, nullable=False),
+    # R4（并发追加保护）：合法链中每个 hash 只能作为 prev 出现一次——并发第二个
+    # 追加必然 IntegrityError（语句级中止），由 append_event 在同事务重读链头重试。
+    Column("prev_hash", String, nullable=False, unique=True),
     Column("hash", String, nullable=False),
 )
 
