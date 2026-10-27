@@ -145,6 +145,10 @@ def query_flow(store, actor, flow_id: str, version: int | None = None,
 
     missing = check_flow_completeness(flow_id, flow.version, locked,
                                       approved_keys, visible_keys)
+    if not rels:
+        # 0 步流程不得判完整（R2 加固）：关系快照为空/缺失时显式标不完整，
+        # 防止空流程被完整性判定误报为可用全流程
+        missing.append({"step_object_id": None, "reason": "no_steps"})
     result = {
         "mode": mode,
         "flow": {"object_id": flow.object_id, "version": flow.version,
@@ -157,6 +161,8 @@ def query_flow(store, actor, flow_id: str, version: int | None = None,
     if missing:
         result["note"] = ("流程可能不完整：以上为按已审核且可见数据展开的部分视图，"
                           "命中部分步骤不代表流程完整")
+        if not rels:
+            result["note"] += "；该流程版本没有任何步骤关系（空流程）"
     return result
 
 

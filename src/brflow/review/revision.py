@@ -4,6 +4,9 @@
 - 修改已审核内容生成新版本：review_state=pending_review、revision_of 指向基准
   版本；历史批准保留但不授权新内容（导出按 content_hash 不匹配自然失效，
   invalidate 语义见 review.service.invalidate_for_new_version）；
+- edit_draft 修订 process 对象：从基准版本复制全部步骤关系到新 flow_version
+  （step 引用/position/conditions 原样）并计入内容哈希——只改标题/正文不丢
+  步骤关系（R2）；
 - 新版本落库 + 审计事件 + 任务回待审核（approved/exported → pending_review，
   转换表白名单）= 同一数据库事务；任务不在 approved/exported 时不推进；
 - content_hash 走内容白名单（object_content_payload）：流程版本计入关系快照，
@@ -96,10 +99,27 @@ def edit_draft(store: Store, engine: Engine, actor, obj_id: str, base_version: i
     missing = set(asset_ids) - set(asset_hashes)
     if missing:
         raise ReferenceValidationError(f"修订引用的资产缺少登记记录：{sorted(missing)}")
-    content_hash = canonical_hash(object_content_payload(version, asset_hashes))
+    # 流程内容修订（R2 修复）：从基准版本复制全部步骤关系到新 flow_version
+    # （step 引用/position/conditions 原样），并把关系快照纳入内容哈希——口径与
+    # runner 草案阶段、revise_flow 一致（object_content_payload 的 relation_snapshot），
+    # 只改标题/正文不再产生"新版本 0 步"的空流程。
+    copied_steps: list[FlowStepRef] = []
+    relation_snapshot: list[dict] | None = None
+    if base.otype == ObjectType.PROCESS:
+        copied_steps = [FlowStepRef(flow_object_id=r.flow_object_id,
+                                    flow_version=new_version,
+                                    step_object_id=r.step_object_id,
+                                    step_version=r.step_version,
+                                    position=r.position, conditions=dict(r.conditions))
+                        for r in store.get_flow_relations(obj_id, base_version)]
+        relation_snapshot = [s.model_dump() for s in copied_steps]
+    content_hash = canonical_hash(object_content_payload(
+        version, asset_hashes, relation_snapshot=relation_snapshot))
     pair = _back_to_review_pair(store, base.created_in_task)
     with engine.begin() as conn:
         store.insert_object_in_conn(conn, version, content_hash)
+        if copied_steps:
+            store.replace_flow_relations_in_conn(conn, obj_id, new_version, copied_steps)
         append_event(conn, actor=actor.user_id, action="draft_revised",
                      entity_type="object", entity_id=obj_id, entity_version=new_version,
                      content_hash=content_hash, task_id=base.created_in_task,
