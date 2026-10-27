@@ -30,7 +30,9 @@ from brflow.audit.service import AuditVerifier, append_event
 from brflow.auth.service import load_identities
 from brflow.cli import main
 from brflow.errors import BrflowError, PermissionDeniedError
-from brflow.models.enums import FindingResolution, ObjectType, TaskStatus
+from brflow.models.enums import (FindingKind, FindingResolution, FindingSeverity,
+                                 ObjectType, TaskStatus)
+from brflow.models.review import Finding
 from brflow.models.tasks import BuildTask
 from brflow.pipeline.ingest import register_document
 from brflow.pipeline.runner import run_task
@@ -253,6 +255,79 @@ def test_resolve_missing_finding_named_rejection(env):
     with pytest.raises(BrflowError, match="发现不存在"):
         resolve(store, engine, registry.actor("bob"), "fnd_missing_wp2",
                 FindingResolution.KEEP_BOTH)
+
+
+# ---- F1：draft 配对 finding 消解校验配对草稿可见性（外部复核 P1） ----
+
+def _build_restricted_pair_task(store: Store, engine, registry, tmp_path: Path,
+                                task_id: str):
+    """双 blinded_sim 草稿（同正文、不同适用条件）→ 真实 pipeline 生成
+    VERSION_CONFLICT 阻断 finding（subject_type=draft，复核 F1 场景）。"""
+    payload = {
+        "simulated": True,
+        "document": {"filename": "restricted-fiction.json", "format": "json"},
+        "sections": [], "images": [],
+        "proposed_objects": [
+            {"otype": "step", "key": "secretA", "title": "Restricted fictional step",
+             "body": "Same fictional instruction", "access_labels": ["blinded_sim"],
+             "applicability": {"version": "A"}},
+            {"otype": "step", "key": "secretB", "title": "Restricted fictional step",
+             "body": "Same fictional instruction", "access_labels": ["blinded_sim"],
+             "applicability": {"version": "B"}},
+        ],
+    }
+    path = tmp_path / "restricted_pair.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    doc_id = register_document(store, store.settings, path)
+    store.create_task(BuildTask(task_id=task_id, status=TaskStatus.NEW,
+                                created_by="alice", document_ids=[doc_id]))
+    run_task(store, engine, task_id, registry.actor("alice"))
+    return next(f for f in store.findings_for_task(task_id)
+                if f.kind == FindingKind.VERSION_CONFLICT)
+
+
+def test_hidden_draft_pair_cannot_be_resolved_by_general_only_reviewer(env, tmp_path):
+    """F1 探针适配：受限配对草稿（blinded_sim）的阻断 finding，
+    general-only reviewer 消解 → 默认拒绝，finding 保持 open、状态零更新。"""
+    store, engine, _, registry = env
+    finding = _build_restricted_pair_task(store, engine, registry, tmp_path,
+                                          "task_wp2_f1a")
+    assert finding.subject_type == "draft"
+    with pytest.raises(PermissionDeniedError):
+        resolve(store, engine, registry.actor("limited"), finding.finding_id,
+                FindingResolution.KEEP_BOTH)
+    assert store.get_finding(finding.finding_id).resolution == FindingResolution.OPEN
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT resolved_by, resolved_at FROM findings WHERE id=:i"),
+            {"i": finding.finding_id}).first()
+    assert row is not None and row[0] is None and row[1] is None
+
+
+def test_visible_reviewer_resolves_draft_pair_finding(env, tmp_path):
+    """F1 对照组：bob（general+blinded_sim）对同一 finding 可正常消解。"""
+    store, engine, _, registry = env
+    finding = _build_restricted_pair_task(store, engine, registry, tmp_path,
+                                          "task_wp2_f1b")
+    resolve(store, engine, registry.actor("bob"), finding.finding_id,
+            FindingResolution.KEEP_BOTH)
+    assert store.get_finding(finding.finding_id).resolution == FindingResolution.KEEP_BOTH
+
+
+def test_unresolvable_draft_pair_subject_defaults_to_deny(env, tmp_path):
+    """F1 默认拒绝：伪造越界 subject_id（draft[0]~draft[99]）→ 主体不可解析
+    （索引越界），拒绝消解、状态零更新——不放行任何无法核实可见性的主体。"""
+    store, engine, _, registry = env
+    finding = _build_restricted_pair_task(store, engine, registry, tmp_path,
+                                          "task_wp2_f1c")
+    store.insert_finding(Finding(
+        finding_id="fnd_forged_wp2", task_id=finding.task_id,
+        kind=FindingKind.VERSION_CONFLICT, severity=FindingSeverity.BLOCKING,
+        subject_type="draft", subject_id="draft[0]~draft[99]"))
+    with pytest.raises(PermissionDeniedError):
+        resolve(store, engine, registry.actor("bob"), "fnd_forged_wp2",
+                FindingResolution.KEEP_BOTH)
+    assert store.get_finding("fnd_forged_wp2").resolution == FindingResolution.OPEN
 
 
 # ---- R6：查询入口统一角色门禁 ----
