@@ -1,6 +1,6 @@
 # BR flow 使用说明（P0 离线骨架）
 
-> **版本状态：模拟链路（SIMULATED）。** 本版本未接入真实模型、RAGFlow 或任何发布通道：解析/视觉/文本整理均为模拟适配器，导出的"目标 dataset"为 SIMULATED 声明，全部演示内容为虚构数据。真实的能力边界与遗留项见 `docs/brflow-交付说明.md`。
+> **版本状态：模拟链路（SIMULATED）。** 本版本未接入真实模型、RAGFlow 或任何发布通道：解析/视觉/文本整理均为模拟适配器，导出的"目标 dataset"为 SIMULATED 声明，全部演示内容为虚构数据。真实的能力边界与遗留项见 `docs/1.0.0.1/交付说明.md`。
 >
 - 产品：Better Rag flow（BR flow）——富媒体知识库建设 Agent，P0 离线骨架
 - 命令名：`brflow`；发行包名：`brflow-agent`
@@ -321,7 +321,7 @@ brflow flow revise <flow_id> --base-version 1 --relations-file rels.json --reaso
 - **全链模拟（SIMULATED）**：解析/视觉理解/文本整理为模拟适配器（透传样例载荷），发布通道不存在（`brflow publish` 为 P2+ 预留，formal 恒空集）；身份为本地受控配置。
 - **真实成立的部分**：SQLite 状态源与事务、内容哈希白名单、任务状态机与 run_token 并发保护、审计事件哈希链（追加-only）、ACL 默认拒绝、文件完成协议、导出快照幂等——以上均有离线测试覆盖。
 - SVG 占位图只验证资产引用/哈希/打包/离线展示，**不代表**真实图片解析、OCR 或视觉理解能力。
-- 其余工程遗留与边界（migrate-db --check 范围、报告 findings 未按 ACL 过滤、导出角色门禁与 spec 字面差异、修订获批后导出的 scope 语义等）逐项记录于 `docs/brflow-交付说明.md`。
+- 其余工程遗留与边界（migrate-db --check 范围、报告 findings 未按 ACL 过滤、导出角色门禁与 spec 字面差异、修订获批后导出的 scope 语义等）逐项记录于 `docs/1.0.0.1/交付说明.md`。
 
 ## 7. 实际运行记录（交付证据，2026-10-26）
 

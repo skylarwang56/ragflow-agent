@@ -48,4 +48,4 @@ brflow doctor                                             # 环境诊断聚合
 
 ## 安装状态
 
-本 Skill 为项目内草案（`skills/brflow/`），**未安装**到 OpenCode 用户技能目录；安装需手动复制并重启会话。格式已对照本机 OpenCode 已安装技能核验（`name`+`description` frontmatter、目录与 name 同名、description 单行，见 `docs/brflow-交付说明.md`）。
+本 Skill 为项目内草案（`skills/brflow/`），**未安装**到 OpenCode 用户技能目录；安装需手动复制并重启会话。格式已对照本机 OpenCode 已安装技能核验（`name`+`description` frontmatter、目录与 name 同名、description 单行，见 `docs/1.0.0.1/交付说明.md`）。

@@ -42,5 +42,5 @@ def test_usage_doc_exists():
     # 本版本为模拟链路的显式声明
     assert "SIMULATED" in usage
     assert "模拟" in usage
-    # 交付说明（遗留与边界）存在
-    assert (ROOT / "docs" / "brflow-交付说明.md").exists()
+    # 交付说明（遗留与边界）存在——自 1.0.0.1 起版本化文档放 docs/<版本号>/
+    assert (ROOT / "docs" / "1.0.0.1" / "交付说明.md").exists()

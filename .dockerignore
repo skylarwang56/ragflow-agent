@@ -1,0 +1,6 @@
+# 构建上下文只保留 pyproject.toml 与 src/
+*
+!pyproject.toml
+!src/
+src/**/__pycache__
+src/**/*.pyc
