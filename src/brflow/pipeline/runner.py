@@ -7,6 +7,8 @@
 - checks 阶段：草案对象 + 流程关系 + findings + 审计事件 + checkpoint/scope
   推进在同一事务提交；事务内任何异常全部回滚（无重复对象、无孤儿事件），
   resume 重跑 checks 不会产生半批次或重复内容；
+- 多文档任务：草案 key 是文档局部命名空间，映射与流程 step_key 解析均以
+  (doc_id, key) 为键；同文档重复 key 在事务内明确拒绝（任务转 failed）；
 - 解析载荷先经 validate_references 对照真实已注册资产引用集
   （{Path(rel_path).name}，由 store.list_assets() 派生）；草案引用资产逐一
   解析为资产 ID 并取全哈希后才开始计算 content_hash——任一缺失即
@@ -225,14 +227,24 @@ def _execute_stages(store, engine, task_id: str, token: str, actor, fingerprint:
 
         scope_versions: dict[str, int] = {}
         relation_scope: dict[str, int] = {}
-        key_to_obj: dict[str, str] = {}
+        key_to_obj: dict[tuple[str, str], str] = {}  # (doc_id, 局部 key) → obj_id（R1）
         with engine.begin() as conn:
+            # 同文档内重复 key 明确拒绝（R1）：局部 key 只在同文档命名空间内有意义，
+            # 重复会让 (doc_id, key) 引用歧义——任一对象写入前整体回滚，任务转 failed
+            seen_keys: set[tuple[str, str]] = set()
+            for e in draft_entries:
+                pair = (e["doc_id"], e["draft"]["key"])
+                if pair in seen_keys:
+                    raise ReferenceValidationError(
+                        f"同一文档内草案 key 重复：doc={e['doc_id']} "
+                        f"key={e['draft']['key']}，拒绝歧义引用")
+                seen_keys.add(pair)
             # 第一遍：分配 obj_id 并落对象；needs_context 资产对应草案直接带状态落库
             versions: list[ObjectVersion] = []
             for e in draft_entries:
                 d = e["draft"]
                 obj_id = ids.new_object_id()
-                key_to_obj[d["key"]] = obj_id
+                key_to_obj[(e["doc_id"], d["key"])] = obj_id
                 scope_versions[obj_id] = 1
                 image_ids = [ref_to_asset[r] for r in d.get("image_refs", [])]
                 src = d.get("source") or {}
@@ -251,17 +263,23 @@ def _execute_stages(store, engine, task_id: str, token: str, actor, fingerprint:
                 versions.append(version)
                 store.insert_object_in_conn(
                     conn, version, canonical_hash(object_content_payload(version, asset_hashes)))
-            # 第二遍：流程对象关系（step_key → 同批已分配 obj_id）+ 快照计入 content_hash
+            # 第二遍：流程对象关系（step_key → 同文档命名空间解析，R1）+ 快照计入 content_hash
             for e, version in zip(draft_entries, versions):
                 d = e["draft"]
                 if d.get("otype") != "process":
                     continue
-                obj_id = key_to_obj[d["key"]]
-                rels = [FlowStepRef(flow_object_id=obj_id, flow_version=1,
-                                    step_object_id=key_to_obj[r["step_key"]],
-                                    step_version=1, position=r["position"],
-                                    conditions=r.get("conditions", {}))
-                        for r in d.get("relations", [])]
+                obj_id = version.object_id  # 当前流程用本轮已生成对象，不从映射重查
+                rels: list[FlowStepRef] = []
+                for r in d.get("relations", []):
+                    ref = (e["doc_id"], r["step_key"])
+                    if ref not in key_to_obj:
+                        raise ReferenceValidationError(
+                            f"流程草案引用的步骤 key 不在同一文档中：doc={e['doc_id']} "
+                            f"step_key={r['step_key']}")
+                    rels.append(FlowStepRef(flow_object_id=obj_id, flow_version=1,
+                                            step_object_id=key_to_obj[ref],
+                                            step_version=1, position=r["position"],
+                                            conditions=r.get("conditions", {})))
                 payload = object_content_payload(
                     version, asset_hashes, relation_snapshot=[r.model_dump() for r in rels])
                 store.update_object_hash_in_conn(conn, obj_id, 1, canonical_hash(payload))
