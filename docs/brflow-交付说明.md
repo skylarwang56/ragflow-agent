@@ -29,9 +29,10 @@
 - spec §11.1 字面：admin=导出。
 - 实际出货（T14/T15 决策）：`export report` = **viewer+**（报告是只读审核产物，不推进状态）；`export package` = **reviewer+**（对象包接近发布物料，从紧）。代码：`src/brflow/export/report.py`、`package.py` 的 `require_role`；e2e `test_full_chain_happy_path`（bob=reviewer 导报告、alice=admin 导包）。
 
-### 1.5 修订获批后的导出 scope 语义（v1 出货）与 ingest 卫生（P1）
+### 1.5 修订获批后的导出 scope 语义（R7 已取代 v1 出货边界）与 ingest 卫生（P1）
 
-- T17 边界：修订（v2）获批后，同任务再次 `export package` 仍按**运行时 scope**（v1）出货；要将 v2 纳入包需走 scope_override 触发的新批次（范围变化 → 先回 pending_review 重审）。P0 语义自洽，但"修订获批后包内自动升级版本"是 P1 体验项。
+- **R7 联动（2026-10-27 落地，取代 T17 的 v1 出货边界）**：批准修订版本时，若 pending_review 任务的 scope 含同对象更旧版本（rejected/needs_context/approved 均可），自动将该条目替换为获批版本（CAS 条件写 + `scope_replaced` 审计事件，old/new 可追溯），随后按新 scope 重算任务状态——reject→edit→approve→export 与补上下文（needs_context）修订闭环均可达 approved，不再按废弃的 v1 出货。控制点是人工对新版本的批准（AGENTS.md §3），无独立调范围入口；幂等（scope 已是同/新版本不重复替换/记事件）；历史版本与 flow_steps 关系锁定不回改（流程仍钉住旧步骤版本）。代码：`src/brflow/review/service.py` `_replace_scope_on_revision_approval`、`src/brflow/storage/repo.py` `replace_scope_entry_in_conn`；测试 `tests/unit/test_fix_wp3.py`。
+- **导出闭包校验 P1 待办**：流程对象经 R7 替换到 v2 后，其 flow_steps 仍锁定步骤 v1（历史版本保留、关系锁定是评审确认的正确语义）——但"包内是否必须包含被引用的步骤版本"（闭包校验）尚未实现；P0 依赖审核者按需以 scope_override 带齐版本。
 - ingest 的 `asset_ref` 未净化、资产 `rel_path` 允许绝对路径（P1 卫生项）：P0 输入为受控样例，未做路径规范化/白名单校验。
 
 ### 1.6 记录与事务的已知局限（P0 接受）

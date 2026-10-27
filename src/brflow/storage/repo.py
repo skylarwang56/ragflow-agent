@@ -415,6 +415,36 @@ class Store:
             ).values(**patch, updated_at=utc_now_iso())
             return conn.execute(stmt).rowcount == 1
 
+    def replace_scope_entry_in_conn(self, conn, task_id: str, object_id: str,
+                                    from_version: int, to_version: int) -> bool:
+        """R7：任务 scope 条目受控替换（CAS）——获批修订版本替代同对象更旧版本。
+
+        守卫 = 任务仍 pending_review 且 scope 恰含 (object_id → from_version)；
+        未命中（并发已替换/状态漂移/scope 已变化）→ False，调用方幂等跳过。
+        scope 为 JSON 整体等值比较（同一序列化器写读一致，键序经 json 往返保持）；
+        relations 条目若含该流程旧版本则同步更新（元数据一致——导出侧关系自
+        WP1/R3 起从 DB 派生，本键已无导出消费方）。历史版本与 flow_steps 关系
+        锁定不回改（评审语义：保留历史版本和关系锁定）。
+        """
+        row = conn.execute(build_tasks.select().where(
+            build_tasks.c.id == task_id)).mappings().first()
+        if row is None or row["status"] != "pending_review":
+            return False
+        scope = dict(row["scope"] or {})
+        versions = dict(scope.get("object_versions") or {})
+        if versions.get(object_id) != from_version:
+            return False
+        new_scope = {**scope, "object_versions": {**versions, object_id: to_version}}
+        relations = dict(scope.get("relations") or {})
+        if relations.get(object_id) == from_version:
+            new_scope["relations"] = {**relations, object_id: to_version}
+        stmt = build_tasks.update().where(
+            build_tasks.c.id == task_id,
+            build_tasks.c.status == "pending_review",
+            build_tasks.c.scope == scope,
+        ).values(scope=new_scope, updated_at=utc_now_iso())
+        return conn.execute(stmt).rowcount == 1
+
     # ---- review ----
     def insert_review(self, r: ReviewRecord) -> bool:
         try:

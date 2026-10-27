@@ -17,7 +17,11 @@
 - reject 幂等：同三元组二次驳回回读既有记录返回（记 reject_idempotent 事件，
   details 保留本轮理由）并对账对象状态（重批后再驳回生效），
   幻影 review_id 与重复 reject 事件不会产生；
-- 状态推进由程序负责：任务推进经 try_acquire_task 换发 token + transition 白名单。
+- 状态推进由程序负责：任务推进经 try_acquire_task 换发 token + transition 白名单；
+- 修订替代审核范围（R7 修复）：批准的版本若新于任务 scope 条目，经控制点（人工
+  批准）触发受控联动——scope 条目 CAS 替换 + scope_replaced 审计事件同事务，
+  随后按新 scope 重算；幂等（scope 已是同/新版本不重复替换/记事件）；历史版本
+  与 flow_steps 关系锁定不回改（导出闭包校验属 P1，见交付说明 §1.5）；
 """
 from ..audit.service import append_event
 from ..auth.service import ensure_visible, require_role
@@ -39,11 +43,51 @@ def _require_reviewer(actor) -> None:
     require_role(actor, Role.REVIEWER, Role.ADMIN)
 
 
+def _replace_scope_on_revision_approval(store, engine, actor, obj_id: str,
+                                        version: int, task_id: str | None) -> None:
+    """R7 受控联动：获批修订版本替代任务审核范围中的同对象更旧版本。
+
+    控制点 = 人工对该版本的批准（AGENTS.md §3：修改已审核内容生成待审核修订、
+    人工确认绑定新版本）——无需独立"调整范围"入口。条件：任务 pending_review
+    且 scope 含同对象更旧版本（v1 状态不限：rejected/needs_context/approved 均
+    替换，后者消解 T17 遗留的"修订获批后仍按旧版出货"）。scope 条件写（CAS）
+    与 scope_replaced 审计事件同一事务；CAS 未命中（并发已替换/状态漂移）→
+    重读现状有界重试，scope 已是同/新版本则幂等跳过、不重复记事件。重算
+    （maybe_approve_task）在本联动之后执行，天然按替换后的新 scope 判定；
+    历史版本与 flow_steps 关系锁定不回改。
+    """
+    if not task_id:
+        return
+    for _ in range(3):  # CAS 未命中重读现状重试（有界）；正常路径一次命中
+        task = store.get_task(task_id)
+        if task is None or task.status != TaskStatus.PENDING_REVIEW:
+            return  # 任务不在待审核：无范围联动（幂等：批准后重开必先回待审核）
+        old_version = task.scope.get("object_versions", {}).get(obj_id)
+        if old_version is None or old_version >= version:
+            return  # scope 未含该对象或已是同/新版本：不重复替换、不重复记事件
+        replaced = False
+        with engine.begin() as conn:
+            replaced = store.replace_scope_entry_in_conn(
+                conn, task_id, obj_id, old_version, version)
+            if replaced:
+                append_event(conn, actor=actor.user_id, action="scope_replaced",
+                             entity_type="task", entity_id=task_id, task_id=task_id,
+                             details={"object_id": obj_id,
+                                      "old_version": old_version,
+                                      "new_version": version,
+                                      "trigger": "revision_approved"})
+        if replaced:
+            return
+
+
 def approve(store, engine, actor, obj_id: str, version: int, note: str = "") -> ReviewRecord:
     """批准一个对象版本：绑定 (object_id, version, content_hash) 三元组。
 
     角色=reviewer/admin → ensure_visible → 状态必须为 pending_review（对已 approved
     的重复批准走幂等返回路径）。成功后翻转对象状态、追加事件，并按需重算任务状态。
+    R7：若任务 scope 含同对象更旧版本，本次获批版本经受控联动替代该条目
+    （scope_replaced 事件），随后按新 scope 重算任务状态——驳回/待补上下文
+    初稿经修订获批后任务可正常闭环。
     """
     _require_reviewer(actor)
     obj = store.get_object(obj_id, version)
@@ -68,6 +112,8 @@ def approve(store, engine, actor, obj_id: str, version: int, note: str = "") -> 
         # 对象状态若因驳回/重提而偏离（同 hash 内容未变），随既有批准记录回到 approved
         if obj.review_state != ReviewState.APPROVED:
             store.update_review_state(obj_id, version, ReviewState.APPROVED)
+        _replace_scope_on_revision_approval(store, engine, actor, obj_id, version,
+                                            obj.created_in_task)
         maybe_approve_task(store, engine, obj.created_in_task, actor)
         return existing
 
@@ -82,6 +128,8 @@ def approve(store, engine, actor, obj_id: str, version: int, note: str = "") -> 
         append_event(conn, actor=actor.user_id, action="approve", entity_type="object",
                      entity_id=obj_id, entity_version=version, content_hash=content_hash,
                      task_id=obj.created_in_task, details={"note": note})
+    _replace_scope_on_revision_approval(store, engine, actor, obj_id, version,
+                                        obj.created_in_task)
     maybe_approve_task(store, engine, obj.created_in_task, actor)
     return store.get_review(obj_id, version, content_hash, Decision.APPROVED)
 
