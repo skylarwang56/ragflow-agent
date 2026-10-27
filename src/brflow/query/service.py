@@ -14,6 +14,9 @@
   {"placeholder": True, "note": "无权限（已过滤）"}（不泄漏 ID/标题/来源/图片路径，
   与 T14 报告同一措辞；计划测试断言占位不含 object_id 键，故不采用报告的
   "object_id": None 形状）；配图按资产标签二次过滤；
+- 角色门禁（R6 修复）：query_flow/query_step 入口统一要求 viewer/reviewer/admin
+  （roles=[] 的已配置身份一律拒），先于 formal 短路——双条件判定（角色允许动作
+  且 资源可见）不依赖身份配置恰好总是有角色；
 - 完整性：check_flow_completeness 生成缺项（no_permission 不泄漏步骤 ID）；
   complete=False 时附中文提示——命中部分步骤不代表流程完整（AGENTS.md §4，
   计划输出结构未含该提示字段，实现者补充 note，已在实现记录注明）；
@@ -22,14 +25,24 @@
 - related_flows 只列已批准且可见的流程（关系展开不绕过权限、不含未发布内容）；
 - 查询为只读操作：不写库、不改状态（计划未要求查询审计事件，未添加）。
 """
-from ..auth.service import can_see, ensure_visible
+from ..auth.service import can_see, ensure_visible, require_role
 from ..errors import (AmbiguousVersionError, BrflowError,
                       PermissionDeniedError, VersionNotApprovedError)
-from ..models.enums import ReviewState
+from ..models.enums import ReviewState, Role
 from ..models.objects import ObjectVersion
 from ..pipeline.checkers import check_flow_completeness
 
 _FORMAL_REASON = "P0 无发布能力：formal 模式只返回已发布内容，当前为空集"
+
+
+def _require_read_role(actor) -> None:
+    """查询入口统一角色门禁（R6 修复）：viewer/reviewer/admin 皆可读，roles=[] 拒。
+
+    必须先于 formal 短路：'角色允许动作 且 资源可见'的双条件判定不因查询模式
+    绕过——无任何角色的已配置身份不得读取知识内容，包括恒空集的 formal 通道
+    （契约入口共用本服务，自动获得同一门禁）。
+    """
+    require_role(actor, Role.VIEWER, Role.REVIEWER, Role.ADMIN)
 
 
 def _formal_result() -> dict:
@@ -115,8 +128,10 @@ def query_flow(store, actor, flow_id: str, version: int | None = None,
     否则恰一合格版本）→ 逐步骤批准+可见判定（不可见 → 占位）→ 完整性缺项清单。
     返回 {mode, flow, objects: {obj_id@ver: payload}（去重集合）, order: [refs],
     complete, missing[, note]}。
+    R6：入口统一角色门禁（viewer+，先于 formal 短路）。
     """
     _check_mode(mode)
+    _require_read_role(actor)
     if mode == "formal":
         return _formal_result()
     flow = _select_version(store, actor, flow_id, version)
@@ -175,8 +190,10 @@ def query_step(store, actor, step_id: str, version: int | None = None,
     显式 flow_version 不免检），再取该流程关系上的 position/conditions 作为前置
     （版本按关系锁定，可消歧）；related_flows = 该步骤版本被哪些已批准且可见的
     流程引用（含各自 position/conditions），是共享步骤合并视图去重的载体。
+    R6：入口统一角色门禁（viewer+，先于 formal 短路）。
     """
     _check_mode(mode)
+    _require_read_role(actor)
     if mode == "formal":
         return _formal_result()
     step = _select_version(store, actor, step_id, version, in_flow, flow_version)
