@@ -2,7 +2,7 @@ import pytest
 import sqlalchemy as sa
 
 from brflow.storage.db import make_engine
-from brflow.storage.schema import upgrade_to_head, current_revision
+from brflow.storage.schema import head_revision, upgrade_to_head, current_revision
 
 
 @pytest.fixture()
@@ -13,7 +13,8 @@ def engine(settings):
 
 def test_upgrade_creates_all_tables_and_revision(engine):
     upgrade_to_head(engine)
-    assert current_revision(engine) == "0001"
+    # 动态取 head（F3）：迁移链增长（0002…）不改本断言
+    assert current_revision(engine) == head_revision()
     names = set(sa.inspect(engine).get_table_names())
     for t in ("knowledge_objects", "object_versions", "flow_steps", "assets",
               "vision_understandings", "build_tasks", "review_records", "findings",

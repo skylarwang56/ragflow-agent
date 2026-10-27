@@ -84,12 +84,15 @@ def test_migrate_check_behind_names_current_and_head(engine, monkeypatch):
     # 函数；按模块全名从 sys.modules 取子模块再打补丁。
     import sys
 
+    from brflow.storage.schema import current_revision
+
     mc = sys.modules["brflow.diagnostics.migrate_check"]
     monkeypatch.setattr(mc, "head_revision", lambda: "9999")
     r = migrate_check(engine)
     assert r["ok"] is False
-    assert r["current"] == "0001" and r["head"] == "9999"
-    assert "0001" in r["mismatch_reason"] and "9999" in r["mismatch_reason"]
+    # current 动态取库内实际版本（F3：迁移链增长到 0002 后仍成立）
+    assert r["current"] == current_revision(engine) and r["head"] == "9999"
+    assert current_revision(engine) in r["mismatch_reason"] and "9999" in r["mismatch_reason"]
     assert "db upgrade" in r["mismatch_reason"]
 
 
