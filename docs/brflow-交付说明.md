@@ -18,7 +18,8 @@
 
 - T14 评审裁决 b：`export report` 当前按任务输出 findings，**未按查看者资源 ACL 过滤**；有 viewer 角色即可看到任务全部发现（对象级内容仍按 ACL 过滤，`test_report_filters_objects_beyond_acl` 覆盖对象部分）。
 - 决策项：findings 的 evidence 是否需要资源级过滤（可能与"审核透明度"冲突），P1 决策。
-- R5 补记（2026-10-27）：draft 配对类 finding（VERSION_CONFLICT/DUPLICATE_CANDIDATE，主体 `draft[i]~draft[j]` 不落库、无资源标签可核）的 evidence 标题对受限身份可见——属本条 findings 读取侧 ACL 决策范围，P1 与 findings 过滤一并处理（写路径已由 R5 默认拒绝收口，见 `review/service.py`）。
+- R5 补记（2026-10-27）：draft 配对类 finding（VERSION_CONFLICT/DUPLICATE_CANDIDATE，主体 `draft[i]~draft[j]` 不落库、无资源标签可核）的 evidence 标题对受限身份可见——属本条 findings 读取侧 ACL 决策范围，P1 与 findings 过滤一并处理（见下条 F1 补记：写路径已全部拒绝收口）。
+- F1 补记（2026-10-27，外部复核推翻 R5 的"draft 配对放行"裁决）：消解阻断 finding 正是任务批准的闸门，属**写权限绕过**——draft 配对分支的放行已移除；`_ensure_finding_subject_visible` 经 finding.task_id 读任务 stage_results 的 text 阶段草稿（含 access_labels），**配对两个草稿的标签都必须过 ensure_visible**，任一步不可解析（stage_results 缺失/无草稿条目/索引越界/标签缺失）→ PermissionDeniedError 默认拒绝。断链长期方案（finding 生成时持久化配对资源映射，不依赖 stage_results 现有结构）记 P1。测试 `tests/unit/test_fix_wp2.py` F1 三例（受限拒绝 + 对照可消解 + 伪造越界主体默认拒绝）。
 
 ### 1.3 验收案例映射的两处说明
 
@@ -33,7 +34,8 @@
 ### 1.5 修订获批后的导出 scope 语义（R7 已取代 v1 出货边界）与 ingest 卫生（P1）
 
 - **R7 联动（2026-10-27 落地，取代 T17 的 v1 出货边界）**：批准修订版本时，若 pending_review 任务的 scope 含同对象更旧版本（rejected/needs_context/approved 均可），自动将该条目替换为获批版本（CAS 条件写 + `scope_replaced` 审计事件，old/new 可追溯），随后按新 scope 重算任务状态——reject→edit→approve→export 与补上下文（needs_context）修订闭环均可达 approved，不再按废弃的 v1 出货。CAS 3 次未命中（并发窗口下任务已非 pending_review 或 scope 已变）则静默放弃，由后续批准的幂等回放再收敛。控制点是人工对新版本的批准（AGENTS.md §3），无独立调范围入口；幂等（scope 已是同/新版本不重复替换/记事件）；历史版本与 flow_steps 关系锁定不回改（流程仍钉住旧步骤版本）。代码：`src/brflow/review/service.py` `_replace_scope_on_revision_approval`、`src/brflow/storage/repo.py` `replace_scope_entry_in_conn`；测试 `tests/unit/test_fix_wp3.py`。
-- **导出闭包校验 P1 待办**：流程对象经 R7 替换到 v2 后，其 flow_steps 仍锁定步骤 v1（历史版本保留、关系锁定是评审确认的正确语义）——但"包内是否必须包含被引用的步骤版本"（闭包校验）尚未实现；P0 依赖审核者按需以 scope_override 带齐版本。
+- **导出闭包校验（F2，2026-10-27 落地，实现本条原 P1 待办的拒绝变体）**：导出业务清单组装阶段，对范围内每个流程版本的每条关系行，校验引用的 (step_object_id, step_version) 在导出对象集内**且**通过"状态+记录"双查有效批准；任一不满足 → ExportInconsistentError（中文指名流程/步骤/原因，提示"请修订流程引用并批准后重试"），先于快照落库（failed attempt 留痕）。不静默改写历史流程关系（修订流程引用并批准后才可导出）。已知限制：scope_override 为 {object_id: version} 单版本映射，**同一对象两个版本无法同包闭包自动打包**——引用已驳回旧版本的流程必须人工改钉新版本并批准；多版本闭包自动打包记 P1。测试 `tests/unit/test_fix_wp3.py` reject→revise→approve→导出被拒→revise_flow 重钉→导出闭环。
+- **迁移 0002（F3，2026-10-27）**：为已应用 0001 的旧库补 audit_events.prev_hash 唯一约束（R4 保护此前仅对新建库生效）。SQLite 不支持 `ADD CONSTRAINT`、`CREATE UNIQUE INDEX` 在 SQLAlchemy 反射中与新建库的内联约束不一致，故按标准流程以当前 metadata 重建表（staging → 复制数据 → 换名 → 重建追加-only 触发器），全程 alembic 事务内、任一步失败整体回滚；历史数据 prev 重复 → 建表前预检显式拒绝（中文明确错误），版本停在 0001、原数据未动。新建库已含约束，幂等跳过。`test_schema.py`/`test_diagnostics.py` 迁移版本断言改动态（原 §1.7 backlog 硬编码项已清）。测试 `tests/unit/test_fix_migration.py` 三例。
 - ingest 的 `asset_ref` 未净化、资产 `rel_path` 允许绝对路径（P1 卫生项）：P0 输入为受控样例，未做路径规范化/白名单校验。
 
 ### 1.6 记录与事务的已知局限（P0 接受）
@@ -46,7 +48,7 @@
 ### 1.7 探针依据指针与小改进 backlog
 
 - `tests/unit/test_diagnostics.py` 的损坏注入探针（翻转 DB 字节）记录在**测试 docstring/注释**中，提交正文未单独说明——以测试文件为准。
-- 小改进 backlog：`doctor` 对 `head_revision` 异常无设防；迁移版本断言硬编码 `"0001"`（新增迁移后需同步改测试）。
+- 小改进 backlog：`doctor` 对 `head_revision` 异常无设防；迁移版本断言硬编码 `"0001"` 一项**已修**（F3：`test_schema.py`/`test_diagnostics.py` 改动态取 head/库内 current）。
 
 ### 1.7a 整分支终审补记（2026-10-26，均不阻塞合入）
 
