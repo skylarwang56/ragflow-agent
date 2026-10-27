@@ -8,6 +8,11 @@
    的陈旧关系记录；范围内流程无关系行即拒绝，R3）+ 资产清单 + 批准记录 +
    权限配置哈希（identities 文件 canonical_hash）+ 模型/提示词/适配器版本
    （任务 config_snapshot）+ 代码版本；
+   导出闭包校验（F2 修复，同阶段先于快照落库）：流程版本锁定的每条步骤引用
+   必须在导出对象集内且"状态+记录"双查有效批准——引用已驳回/不在包内版本的
+   包显式拒绝（指名流程/步骤/原因，提示修订流程引用并批准后重试），不静默
+   改写旧流程关系；同对象多版本闭包自动打包受 scope_override 单版本限制，
+   属 P1（交付说明 §1.5）；
    business_hash = canonical_hash(business)——剔除 ts/operator/id/prev；
    files（各文件哈希）同样不参与：report.html 含操作者视角，files 入 business
    会破坏"同内容跨操作者可复用"的幂等语义；
@@ -123,6 +128,36 @@ def _build_business(store, settings, task, scope_versions: dict[str, int]) -> di
             raise ExportInconsistentError(
                 f"流程关系缺失：流程 {fid} v{relation_scope[fid]} 在范围内没有任何"
                 "步骤关系行，对象与关系无法组成一致闭包，拒绝导出")
+        # 导出闭包校验（F2 修复）：流程版本锁定的每条步骤引用都必须在导出对象集
+        # 内且通过"状态+记录"双查有效批准——R7 替换 scope 后，流程 v1 仍锁定已
+        # 驳回/不在包内的步骤 v1，此类包一律拒绝（先于快照落库，failed attempt
+        # 留痕）；不静默改写旧流程关系，修订流程引用并批准后重试。
+        for r in rels:
+            step = store.get_object(r.step_object_id, r.step_version)
+            h = (store.get_object_hash(r.step_object_id, r.step_version)
+                 if step is not None else None)
+            has_approval = (
+                step is not None and h is not None
+                and store.get_review(r.step_object_id, r.step_version,
+                                     h, Decision.APPROVED) is not None)
+            if (scope_versions.get(r.step_object_id) == r.step_version
+                    and step is not None
+                    and step.review_state == ReviewState.APPROVED
+                    and has_approval):
+                continue
+            if step is None:
+                reason = "步骤版本不存在"
+            elif scope_versions.get(r.step_object_id) != r.step_version:
+                reason = (f"不在导出对象集内（当前范围指向 "
+                          f"v{scope_versions.get(r.step_object_id)}）")
+            elif step.review_state != ReviewState.APPROVED:
+                reason = f"当前状态 {step.review_state.value}，非有效批准"
+            else:
+                reason = "缺少与内容哈希一致的批准记录"
+            raise ExportInconsistentError(
+                f"导出闭包不一致：流程 {fid} v{relation_scope[fid]} 引用步骤 "
+                f"{r.step_object_id} v{r.step_version}，{reason}；"
+                "请修订流程引用并批准后重试")
         relations[fid] = {"flow_version": relation_scope[fid],
                           "steps_hash": canonical_hash([r.model_dump() for r in rels])}
     approvals = []

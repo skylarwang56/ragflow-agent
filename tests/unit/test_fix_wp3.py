@@ -26,13 +26,14 @@ import pytest
 from sqlalchemy import text
 
 from brflow.auth.service import load_identities
+from brflow.errors import ExportInconsistentError
 from brflow.export.package import export_package
 from brflow.models.enums import (Decision, FindingResolution, FindingSeverity,
                                  ObjectType, ReviewState, TaskStatus)
 from brflow.models.tasks import BuildTask
 from brflow.pipeline.ingest import register_document
 from brflow.pipeline.runner import run_task
-from brflow.review.revision import edit_draft
+from brflow.review.revision import edit_draft, revise_flow
 from brflow.review.service import approve, reject, resolve
 from brflow.storage.db import make_engine
 from brflow.storage.repo import Store
@@ -83,12 +84,15 @@ def _scope_replaced_events(engine, task_id: str) -> list[dict]:
 # ---- R7 主路径：驳回初稿 → 修订获批 → 任务闭环 + 导出 ----
 
 def test_rejected_draft_completes_after_revision_approval(env):
-    """reject v1 → edit_draft v2 → approve v2：任务 approved、scope 指向 v2、
-    scope_replaced 事件可追溯、导出对象文件 version=2（探针适配 + 加强）。"""
+    """reject v1 → edit_draft v2 → approve v2：R7 联动使任务 approved、scope 指向
+    v2；默认导出被 F2 闭包校验拒绝（流程 v1 仍引用已驳回且不在包内的步骤 v1）→
+    revise_flow 重钉步骤 v2 → approve 流程 v2（联动替换）→ 导出成功且流程 v2
+    引用全部在包内并有效批准（复核 F2 补测语义：有效包或明确拒绝）。"""
     store, engine, settings, registry = env
     bob = registry.actor("bob")
     task = _build_task(store, engine, registry, task_id="task_wp3_probe")
     target = next(o for o in _scope_objects(store, task) if o.otype == ObjectType.STEP)
+    flow = next(o for o in _scope_objects(store, task) if o.otype == ObjectType.PROCESS)
     for o in _scope_objects(store, task):
         if o.object_id != target.object_id:
             approve(store, engine, bob, o.object_id, o.version)
@@ -106,15 +110,39 @@ def test_rejected_draft_completes_after_revision_approval(env):
     # v1 驳回历史保留（不被抹写、不要求重批被驳回内容）；审核范围指向获批 v2
     assert store.get_object(target.object_id, 1).review_state == ReviewState.REJECTED
     assert after.scope["object_versions"][target.object_id] == 2
+    # F2 闭包校验：默认导出被拒——流程 v1 锁定的步骤 v1 已驳回且不在包内
+    with pytest.raises(ExportInconsistentError, match="请修订流程引用并批准后重试"):
+        export_package(store, engine, settings, bob, task.task_id)
+    assert store.snapshots_for_task(task.task_id, "package") == []
+
+    # 受控闭环：revise_flow 重钉全部步骤到当前范围版本（target→v2，其余→v1）
+    entries = [{"step_object_id": oid, "step_version": ver, "position": i + 1,
+                "conditions": {}}
+               for i, (oid, ver) in enumerate(sorted(after.scope["object_versions"].items()))
+               if oid != flow.object_id]
+    reflowed = revise_flow(store, engine, bob, flow.object_id, 1, entries,
+                           reason="重钉获批步骤（虚构）")
+    approve(store, engine, bob, reflowed.object_id, reflowed.version)  # 联动替换流程条目
+    final = store.get_task(task.task_id)
+    assert final.status == TaskStatus.APPROVED
+    assert final.scope["object_versions"][flow.object_id] == 2
+
+    # scope_replaced 事件恰 2 条：步骤 1→2、流程 1→2，old/new 可追溯
     events = _scope_replaced_events(engine, task.task_id)
-    assert len(events) == 1
-    assert events[0]["object_id"] == target.object_id
-    assert (events[0]["old_version"], events[0]["new_version"]) == (1, 2)
-    assert events[0]["trigger"] == "revision_approved"
-    # 导出闭环：默认 scope（已联动）导出，对象文件 version=2
+    assert {(e["object_id"], e["old_version"], e["new_version"]) for e in events} == {
+        (target.object_id, 1, 2), (flow.object_id, 1, 2)}
+    # 导出成功且闭包一致：流程 v2 引用的每对 (step, version) 都在包内且 approved
     exported = export_package(store, engine, settings, bob, task.task_id)
-    obj = json.loads((Path(exported["dir"]) / f"objects/{target.object_id}.json").read_bytes())
-    assert obj["version"] == 2
+    manifest = json.loads((Path(exported["dir"]) / "manifest.json").read_bytes())
+    included = {(o["object_id"], o["version"]) for o in manifest["objects"]}
+    assert (target.object_id, 2) in included and (flow.object_id, 2) in included
+    rel = json.loads((Path(exported["dir"]) / f"relations/{flow.object_id}.json").read_bytes())
+    assert rel["flow_version"] == 2
+    for s in rel["steps"]:
+        assert (s["step_object_id"], s["step_version"]) in included, (
+            f"包内流程引用越界：{s['step_object_id']} v{s['step_version']}")
+        assert store.get_object(
+            s["step_object_id"], s["step_version"]).review_state == ReviewState.APPROVED
 
 
 # ---- needs_context 变体：待补上下文初稿经修订闭环（评审点名同类风险） ----
