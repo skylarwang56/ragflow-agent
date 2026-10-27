@@ -241,8 +241,12 @@ def _ensure_draft_pair_visible(store, actor, finding) -> None:
             f"发现主体不可解析，默认拒绝消解：{finding.subject_type}:{finding.subject_id}")
     task = store.get_task(finding.task_id) if finding.task_id else None
     entries = None
-    if task is not None:
-        entries = (task.stage_results or {}).get("text:drafts", {}).get("drafts")
+    # 畸形持久化数据（stage_results/text:drafts 非 dict）不逃逸 AttributeError，
+    # 统一按"主体不可解析"默认拒绝（复审建议项）
+    if task is not None and isinstance(task.stage_results, dict):
+        text_stage = task.stage_results.get("text:drafts")
+        if isinstance(text_stage, dict):
+            entries = text_stage.get("drafts")
 
     def _labels_at(idx: int, ref: str) -> list[str]:
         try:

@@ -330,6 +330,24 @@ def test_unresolvable_draft_pair_subject_defaults_to_deny(env, tmp_path):
     assert store.get_finding("fnd_forged_wp2").resolution == FindingResolution.OPEN
 
 
+def test_malformed_stage_results_defaults_to_deny(env, tmp_path):
+    """F1 加固（复审建议项）：stage_results["text:drafts"] 为非 dict 真值
+    （畸形持久化数据）→ 统一转 PermissionDeniedError 默认拒绝，
+    不逃逸 AttributeError 破坏错误契约；finding 状态零更新。"""
+    store, engine, _, registry = env
+    finding = _build_restricted_pair_task(store, engine, registry, tmp_path,
+                                          "task_wp2_f1d")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "UPDATE build_tasks SET stage_results=:s WHERE id=:t"),
+            {"s": json.dumps({"text:drafts": "corrupted"}),
+             "t": finding.task_id})
+    with pytest.raises(PermissionDeniedError):
+        resolve(store, engine, registry.actor("bob"), finding.finding_id,
+                FindingResolution.KEEP_BOTH)
+    assert store.get_finding(finding.finding_id).resolution == FindingResolution.OPEN
+
+
 # ---- R6：查询入口统一角色门禁 ----
 
 def test_query_cli_rejects_identity_without_any_role(env, capsys):

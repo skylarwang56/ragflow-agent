@@ -148,8 +148,10 @@ def _build_business(store, settings, task, scope_versions: dict[str, int]) -> di
             if step is None:
                 reason = "步骤版本不存在"
             elif scope_versions.get(r.step_object_id) != r.step_version:
+                # 引用版本存在但范围不指向它：附该版本当前状态（如 rejected）便于定位
                 reason = (f"不在导出对象集内（当前范围指向 "
-                          f"v{scope_versions.get(r.step_object_id)}）")
+                          f"v{scope_versions.get(r.step_object_id)}，"
+                          f"该版本当前状态 {step.review_state.value}）")
             elif step.review_state != ReviewState.APPROVED:
                 reason = f"当前状态 {step.review_state.value}，非有效批准"
             else:

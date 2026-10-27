@@ -157,6 +157,28 @@ def test_upgrade_rejects_broken_history_and_preserves_data(tmp_path):
         engine.dispose()
 
 
+def test_upgrade_clears_residual_staging_table(tmp_path):
+    """复审订正（原子性实测）：staging 建表为 pysqlite 下 DDL autocommit、不随
+    事务回滚——上次失败尝试可能残留空 audit_events_new。建表前 DROP IF EXISTS
+    自愈：升级成功、残留被清理、终态与全新升级一致。"""
+    engine = make_engine(f"sqlite:///{tmp_path / 'residual.sqlite3'}")
+    try:
+        _create_baseline_database(engine)
+        with engine.begin() as conn:  # 预置失败尝试可能残留的空 staging 表
+            conn.exec_driver_sql(
+                "CREATE TABLE audit_events_new (event_id VARCHAR PRIMARY KEY)")
+        upgrade_to_head(engine)
+        assert current_revision(engine) == head_revision() == "0002"
+        names = set(inspect(engine).get_table_names())
+        assert "audit_events" in names and "audit_events_new" not in names
+        assert _prev_hash_protected(engine)
+        with engine.connect() as conn:
+            assert conn.execute(
+                text("SELECT COUNT(*) FROM audit_events")).scalar() == 0
+    finally:
+        engine.dispose()
+
+
 @pytest.fixture()
 def env(settings, tmp_path):
     settings.data_root.mkdir(parents=True, exist_ok=True)

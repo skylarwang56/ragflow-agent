@@ -111,7 +111,9 @@ def test_rejected_draft_completes_after_revision_approval(env):
     assert store.get_object(target.object_id, 1).review_state == ReviewState.REJECTED
     assert after.scope["object_versions"][target.object_id] == 2
     # F2 闭包校验：默认导出被拒——流程 v1 锁定的步骤 v1 已驳回且不在包内
-    with pytest.raises(ExportInconsistentError, match="请修订流程引用并批准后重试"):
+    # （消息附该引用版本当前状态 rejected，复审建议项）
+    with pytest.raises(ExportInconsistentError,
+                       match=r"不在导出对象集内.*rejected.*请修订流程引用并批准后重试"):
         export_package(store, engine, settings, bob, task.task_id)
     assert store.snapshots_for_task(task.task_id, "package") == []
 
