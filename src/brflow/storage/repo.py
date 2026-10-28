@@ -429,6 +429,24 @@ class Store:
         ).values(scope=new_scope, updated_at=utc_now_iso())
         return conn.execute(stmt).rowcount == 1
 
+    def update_scope_in_conn(self, conn, task_id: str, *, old_scope: dict,
+                             new_scope: dict, allowed_statuses: set[str]) -> bool:
+        """工作台检查编辑通道的 scope 原子替换（CAS，W2）。
+
+        与 R7 replace_scope_entry_in_conn 的差异：支持多对象增删与流程关系条目
+        替换，状态门槛为集合（pending_review/approved/exported——检查编辑不要求
+        批准，但处理未完成/失败的任务不构成"当前有效结果"）。守卫 = 任务状态在
+        允许集合内 且 scope 仍等于读取时的 old_scope；未命中（并发已替换/状态
+        漂移）→ False，调用方在事务内触发回滚后有界重试。JSON 整体等值比较，
+        与 R7 同一序列化器写读一致。
+        """
+        stmt = build_tasks.update().where(
+            build_tasks.c.id == task_id,
+            build_tasks.c.status.in_(sorted(allowed_statuses)),
+            build_tasks.c.scope == old_scope,
+        ).values(scope=new_scope, updated_at=utc_now_iso())
+        return conn.execute(stmt).rowcount == 1
+
     # ---- review ----
     def insert_review(self, r: ReviewRecord) -> bool:
         try:
