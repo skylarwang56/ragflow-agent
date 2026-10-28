@@ -339,7 +339,7 @@ def test_acl_placeholder_and_denial(env_blinded_labels):
     assert r_step["object"]["object_id"] == s5_id
 
 
-# ---- 用例 5：formal 恒空集 + 原因（P0 无发布通道） ----
+# ---- 用例 5：formal 对未发布（approved）内容返回空集 + 原因（P0 无发布通道；approved ≠ published） ----
 
 def test_formal_empty_with_reason(env_approved_world):
     store, engine, registry, task = env_approved_world
@@ -351,6 +351,118 @@ def test_formal_empty_with_reason(env_approved_world):
     assert r["results"] == [] and r["complete"] is False and "formal" in r["reason"]
     rs = query_step(store, alice, s2.object_id, mode="formal")
     assert rs["results"] == [] and "formal" in rs["reason"]
+
+
+# ---- 用例 5b（PR-4）：formal 资源级过滤钩子（交付说明 §1.6） ----
+# P1 无发布通道：以 store 直插 PUBLISHED 状态对象为测试桩，使资源级过滤可测；
+# 发布通道落地属 P2，届时 formal 流程展开另行裁决（台账 Ruling）。
+
+def _insert_published(store, title: str, access_labels: list[str],
+                      otype: ObjectType = ObjectType.STEP) -> ObjectVersion:
+    """测试桩：直插 PUBLISHED 状态对象（approve/runner 均不可达该状态）。"""
+    v = ObjectVersion(object_id=ids.new_object_id(), version=1, otype=otype,
+                      title=title, body="已发布正文（虚构）", image_refs=[],
+                      applicability={}, source_refs=[], access_labels=access_labels,
+                      review_state=ReviewState.PUBLISHED)
+    store.insert_object(v, canonical_hash(object_content_payload(v, {})))
+    return v
+
+
+def test_formal_filters_published_by_acl(env_approved_world):
+    """已发布但不可见 → 空集 + filtered_count（计数透明、证据过滤，同 findings ACL）。"""
+    store, engine, registry, task = env_approved_world
+    blind = _insert_published(store, "已发布揭盲步骤（虚构）", ["blinded_sim"])
+    carol = registry.actor("carol")  # 仅 general，无 blinded_sim
+
+    r = query_step(store, carol, blind.object_id, mode="formal")
+    assert r["results"] == [] and r["filtered_count"] == 1
+    assert r["complete"] is False and "reason" in r
+    # 响应不出现受限对象的 ID/标题（调用方已知的 ID 不回显，标题正文零泄漏）
+    dumped = json.dumps(r, ensure_ascii=False)
+    assert blind.object_id not in dumped and "揭盲" not in dumped
+
+    # 对照：bob 具备 blinded_sim → 单版本载荷
+    r_bob = query_step(store, registry.actor("bob"), blind.object_id, mode="formal")
+    assert r_bob["complete"] is True and len(r_bob["results"]) == 1
+    assert r_bob["results"][0]["object_id"] == blind.object_id
+
+
+def test_formal_returns_visible_published(env_approved_world):
+    """已发布且可见 → 单版本载荷（对象级完整服务）。"""
+    store, engine, registry, task = env_approved_world
+    pub = _insert_published(store, "已发布公开步骤（虚构）", ["general"])
+    carol = registry.actor("carol")
+
+    r = query_step(store, carol, pub.object_id, mode="formal")
+    assert r["complete"] is True and len(r["results"]) == 1
+    payload = r["results"][0]
+    assert payload["object_id"] == pub.object_id and payload["version"] == 1
+    assert payload["title"] == "已发布公开步骤（虚构）" and payload["body"]
+    assert "reason" not in r and "filtered_count" not in r
+
+
+def test_formal_serves_only_published_not_approved(env_approved_world):
+    """approved ≠ published：formal 只认 PUBLISHED（spec D8，防 approved 冒充）。"""
+    store, engine, registry, task = env_approved_world
+    s2 = _one(store, task, S2_TITLE)  # approved：preview 可检索，但未发布
+    alice = registry.actor("alice")
+
+    r_prev = query_step(store, alice, s2.object_id)  # 对照：preview 正常可读
+    assert r_prev["object"]["object_id"] == s2.object_id
+
+    # formal 空集+原因（不区分"不存在/未发布"，formal 不可探测对象存在性）
+    r = query_step(store, alice, s2.object_id, mode="formal")
+    assert r["results"] == [] and "reason" in r and "filtered_count" not in r
+    r2 = query_step(store, alice, "obj_missing", mode="formal")
+    assert r2["results"] == [] and "reason" in r2 and "filtered_count" not in r2
+
+
+def test_formal_multiple_published_requires_clarification(env_approved_world):
+    """多个已发布版本 → 请求澄清（AGENTS.md §4；候选已过可见性过滤）。"""
+    store, engine, registry, task = env_approved_world
+    v1 = _insert_published(store, "已发布步骤（虚构）", ["general"])
+    v2 = ObjectVersion(object_id=v1.object_id, version=2, otype=v1.otype,
+                       title=v1.title, body="已发布正文 v2（虚构）", image_refs=[],
+                       applicability={}, source_refs=[], access_labels=["general"],
+                       review_state=ReviewState.PUBLISHED)
+    store.insert_object(v2, canonical_hash(object_content_payload(v2, {})))
+    alice = registry.actor("alice")
+
+    with pytest.raises(AmbiguousVersionError) as ei:
+        query_step(store, alice, v1.object_id, mode="formal")
+    assert {c["version"] for c in ei.value.candidates} == {1, 2}
+    # 指定版本后可读取
+    r = query_step(store, alice, v1.object_id, version=2, mode="formal")
+    assert r["results"][0]["version"] == 2
+
+
+def test_formal_flow_per_object_without_expansion(env_approved_world):
+    """query_flow formal = 流程对象级视图：发布流程对象本身 → 单载荷；
+    步骤展开（order/objects/完整性）属 P2，响应不含之。未发布 → 空集+原因。"""
+    store, engine, registry, task = env_approved_world
+    alice = registry.actor("alice")
+    p1 = _one(store, task, P1_TITLE)  # approved 流程，未发布
+
+    r0 = query_flow(store, alice, p1.object_id, mode="formal")
+    assert r0["results"] == [] and "reason" in r0 and "filtered_count" not in r0
+
+    pf = _insert_published(store, "已发布流程（虚构）", ["general"], otype=ObjectType.PROCESS)
+    r = query_flow(store, alice, pf.object_id, mode="formal")
+    assert r["complete"] is True and len(r["results"]) == 1
+    assert r["results"][0]["otype"] == "process"
+    assert "order" not in r and "objects" not in r
+
+
+def test_flow_object_itself_invisible_denied(env_blinded_labels):
+    """案例 G 补测（交付说明 §1.3）：流程对象自身整体不可见 → preview 直接拒绝，
+    拒绝信息不泄漏流程标题/内容。"""
+    store, engine, registry, task, p3_id, s5_id, s6a_id = env_blinded_labels
+    carol = registry.actor("carol")
+    blind_flow = _insert_flow(store, engine, registry, "整体受限流程（虚构）",
+                              [(s6a_id, 1, 1, {})], access_labels=["blinded_sim"])
+    with pytest.raises(PermissionDeniedError) as ei:
+        query_flow(store, carol, blind_flow)
+    assert blind_flow in str(ei.value) and "整体受限流程" not in str(ei.value)
 
 
 # ---- 用例 6：多批准版本必须请求澄清，候选已过 ACL ----

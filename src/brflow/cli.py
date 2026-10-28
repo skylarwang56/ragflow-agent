@@ -484,9 +484,17 @@ def _cmd_query(args, settings, store, actor) -> int:
 
 
 def _render_query(result: dict) -> str:
-    if result.get("results") == [] and "reason" in result:  # formal 短路
-        # _formal_result() 不含 mode 键（query/service.py），文本渲染按 formal 呈现
-        return f"模式：formal\n结果：空集\n原因：{result['reason']}"
+    if result.get("results") == [] and "reason" in result:  # formal 空集/过滤
+        # _formal_object_view() 不含 mode 键（query/service.py），文本渲染按 formal 呈现
+        head = "模式：formal\n结果：空集"
+        if "filtered_count" in result:  # 过滤形态：只给计数，不渲染对象内容
+            head += f"（{result['filtered_count']} 项因权限已过滤）"
+        return f"{head}\n原因：{result['reason']}"
+    if result.get("results"):  # formal 非空：载荷按 JSON 行完整呈现（不丢字段）
+        lines = ["模式：formal", f"结果：{len(result['results'])} 项"]
+        lines += [json.dumps(p, ensure_ascii=False, sort_keys=True)
+                  for p in result["results"]]
+        return "\n".join(lines)
     lines: list[str] = []
     if "flow" in result:  # flow 展开
         flow = result["flow"]

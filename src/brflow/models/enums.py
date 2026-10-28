@@ -19,6 +19,10 @@ class ReviewState(str, Enum):
     APPROVED = "approved"
     REJECTED = "rejected"
     NEEDS_CONTEXT = "needs_context"
+    # P2+ 预留（发布通道属 P2，镜像 TaskStatus 的预留先例）：当前无状态转换可
+    # 到达、无任何写入方；P1 formal 资源级过滤按本状态过滤，测试经 store 直插。
+    # DB 列为 String 无 CHECK，旧库不含 "published" 行，无需迁移。
+    PUBLISHED = "published"
 
 
 class ObjectType(str, Enum):

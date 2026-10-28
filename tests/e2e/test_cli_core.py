@@ -211,9 +211,10 @@ def test_viewer_cannot_import_or_run_tasks(tmp_path):
     assert r.returncode == 0 and "暂无任务" in r.stdout
 
 
-# ---- T20 交付期回归：query --mode formal 文本渲染（formal 恒空集+原因，无裸 traceback） ----
-# 缺陷背景：_formal_result() 不含 mode 键，_render_query 短路分支取 result['mode'] 抛 KeyError；
-# 修复：渲染分支固定输出"模式：formal"（src/brflow/cli.py，见交付说明）。
+# ---- T20 交付期回归：query --mode formal 文本渲染（未发布目标 → 空集+原因，无裸 traceback） ----
+# 缺陷背景（P0）：_formal_result() 不含 mode 键，_render_query 短路分支取 result['mode'] 抛 KeyError；
+# 修复：渲染分支固定输出"模式：formal"（src/brflow/cli.py，见交付说明）。P1 PR-4 起
+# formal 为按对象过滤视图，空集/过滤/非空三形态各有渲染分支（tests/unit/test_cli_render.py）。
 
 def test_query_formal_text_render_empty_with_reason(tmp_path):
     _init(tmp_path)
