@@ -1,10 +1,10 @@
-# BR flow 使用说明（P0 离线骨架）
+# BR flow 使用说明
 
-> **版本状态：模拟链路（SIMULATED）。** 本版本未接入真实模型、RAGFlow 或任何发布通道：解析/视觉/文本整理均为模拟适配器，导出的"目标 dataset"为 SIMULATED 声明，全部演示内容为虚构数据。真实的能力边界与遗留项见 `docs/1.0.0.1/交付说明.md`。
+> **版本状态：1.1.0.0（浏览器工作台 + 真实 DOCX 解析导入）。** 文档解析为本地确定性真实解析（无模型调用）；视觉理解与文本语义划分仍为模拟/确定性规则（页面显著标注）。发布到 RAGFlow 仍属后续版本；全部演示内容为虚构数据。历史版本说明见 `docs/1.0.0.1/交付说明.md`，本版本交付说明见 `docs/1.1.0.0/交付说明.md`。
 >
-- 产品：Better Rag flow（BR flow）——富媒体知识库建设 Agent，P0 离线骨架
-- 命令名：`brflow`；发行包名：`brflow-agent`
-- 设计文档：`docs/superpowers/specs/2026-10-23-brflow-agent-design.md`
+- 产品：Better Rag flow（BR flow）——富媒体知识库建设 Agent
+- 命令名：`brflow`；发行包名：`brflow-agent`；工作台入口：`python -m brflow.web`（或 `scripts/启动BR工作台.bat`）
+- 设计文档：`docs/superpowers/specs/2026-10-23-brflow-agent-design.md`；实施计划：`docs/superpowers/plans/2026-10-28-brflow-web-workbench.md`
 - 命令速查（Skill 草案）：`skills/brflow/SKILL.md`、`skills/brflow/references/commands.md`
 
 ---
@@ -18,13 +18,13 @@ python -m pip install -e .
 brflow --help   # 应列出 init/db/import-docs/task/review/draft/flow/export/query/audit/migrate-db/doctor/publish
 ```
 
-依赖仅 `pydantic`、`pydantic-settings`、`sqlalchemy>=2`、`alembic`（dev 另加 `pytest`）。**不安装**任何数据库驱动或 HTTP 框架；配置 MySQL URL 会在启动时明确报错"P0 仅支持 SQLite，MySQL 属 P2+"。
+运行时依赖：`pydantic`、`pydantic-settings`、`sqlalchemy>=2`、`alembic`、`python-docx`（DOCX 解析）、`fastapi`+`uvicorn`+`python-multipart`（工作台）；dev 另加 `pytest`、`httpx`。配置 MySQL URL 会在启动时明确报错"P0 仅支持 SQLite，MySQL 属 P2+"。
 
 开发/回归测试：
 
 ```bash
 python -m pip install -e ".[dev]"
-python -m pytest -q   # P0 交付时全量 148 passed（见 §7 实际运行记录）
+python -m pytest -q   # 1.1.0.0 交付时全量通过数见 docs/1.1.0.0/交付说明.md（§7 为 1.0.0.1 历史）
 ```
 
 ## 2. 初始化（init）与身份配置
@@ -349,3 +349,29 @@ brflow flow revise <flow_id> --base-version 1 --relations-file rels.json --reaso
 **未执行**（P0 范围外，明确标注）：`brflow publish`（P2+ 预留，执行返回退出码 2）、真实模型调用、RAGFlow 写入、MySQL 路径。
 
 全量测试（交付时）：`python -m pytest -q` → **148 passed**（含本次新增的 Skill/文档自检与 formal 渲染回归测试；修复记录见交付说明）。
+
+## 8. 浏览器工作台（1.1.0.0 新增，推荐日常入口）
+
+### 8.1 启动与停止
+
+- 双击 `scripts\启动BR工作台.bat`（自动检查 Python/brflow 安装、端口占用、轮询就绪后打开浏览器）；或手工执行：
+
+```bash
+brflow init --identities config/identities.example.json   # 首次（库已存在则跳过）
+python -m brflow.web    # 默认 http://127.0.0.1:8765，Ctrl+C 停止
+```
+
+- 仅监听本机回环 127.0.0.1（Host 校验拒绝其他域名，Origin 需同源）；操作者由配置项 `BRFLOW_WEB_ACTOR`（默认 alice）决定，页面无身份下拉框。
+- 端口/地址/上传上限可用环境变量覆盖：`BRFLOW_WEB_PORT`（默认 8765）、`BRFLOW_WEB_HOST`（默认 127.0.0.1）、`BRFLOW_UPLOAD_MAX_MB`（默认 20）。
+
+### 8.2 三区域使用
+
+1. **上传与任务**：选择 .docx（真实解析）或 .json（演示载荷）并勾选虚构声明（必选）→ 上传即登记；在任务列表点"运行"。中断遗留任务（服务上次未完成）标注"中断"，点"继续"显式续跑。"载入演示任务"为独立入口，数据为 SIMULATED 模拟载荷，显著标记。
+2. **对照检查**：任务完成后选择任务——左侧来源文档（按原文顺序），右侧知识对象卡片（流程卡含步骤顺序，可上移/下移重排）。点卡片"定位来源"滚动高亮；"编辑"修改标题/正文；"拆分"按正文段落一分为二（配图勾选归属）；"合并"两卡合一。保存即落库，立即成为该任务当前有效结果（版本号 +1，状态待审核）——**这不是正式审核，不产生批准记录**。重复候选/图文冲突等 findings 提示不阻断下载。
+3. **整理文档下载**：选任务 → 点"下载整理文档"主按钮 → 得到独立 DOCX（流程章节、按流程关系排序的步骤、条件注记、表格还原、嵌入图片+图注、来源简注）。**下载不需要任何批准**；每次导出为独立文件（导出历史可回溯），不覆盖历史下载。
+
+### 8.3 工作台与正式审核通道的关系
+
+- 工作台的编辑走 `review/workbench` 服务：新版本诚实标记 pending_review；如需进入正式审核（批准/导出知识包/发布），仍用 CLI（`brflow review approve` → `brflow export package`），两者共用同一对象库与版本，互不冲突。
+- 工作台"下载整理文档"是面向用户的 DOCX 交付通道，与 package 发布通道（批准门槛）语义互不影响。
+- 页面能力标注为如实声明：解析=真实（本地确定性解析）、视觉=模拟、文本划分=确定性规则。

@@ -1,0 +1,24 @@
+# BR flow 浏览器工作台（单机部署）
+# 用法：docker compose up -d --build
+# 说明：docs/1.1.0.0/Docker部署说明.md
+# 边界：仅绑定本机回环地址；数据落命名卷；镜像内无业务数据/密钥。
+services:
+  brflow-web:
+    build: .
+    image: better-rag-agent:1.1.0.0
+    container_name: brflow-web
+    ports:
+      - "127.0.0.1:8765:8765"   # 只发布到本机回环，不对局域网开放
+    volumes:
+      - brflow-data:/data       # 库/资产/导出/日志/身份配置统一持久化
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  brflow-data:

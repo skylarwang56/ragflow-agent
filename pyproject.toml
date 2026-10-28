@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "brflow-agent"
-version = "1.0.0.1"
+version = "1.1.0.0"
 description = "Better Rag flow（BR flow）——富媒体知识库建设 Agent"
 requires-python = ">=3.12"
 dependencies = [
