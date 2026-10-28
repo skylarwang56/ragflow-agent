@@ -16,12 +16,18 @@ _UNINITIALIZED_ROW = "库未初始化（无迁移版本记录）：请先运行 
 def migrate_check(engine) -> dict:
     """三态检查，返回 ``{ok, current, head, mismatch_reason}``：
 
+    - head 读取失败（迁移脚本目录缺失/损坏等）→ ok=False + "head 读取失败"
+      （PR-5 设防：诊断边界自身不抛，doctor/migrate-db 渲染层按失败项呈现）；
     - 库未初始化（无 alembic_version 表或无版本记录）→ ok=False + init 提示
       （复用 T17 open_store/upgrade_store 的守卫语义文案）；
     - 版本落后（current != head）→ ok=False，指名 current 与 head；
     - 一致 → ok=True，mismatch_reason=None。
     """
-    head = head_revision()
+    try:
+        head = head_revision()
+    except Exception as exc:  # 诊断边界：坏安装/坏脚本目录不得裸崩（交付说明 §1.7）
+        return {"ok": False, "current": None, "head": None,
+                "mismatch_reason": f"迁移版本：head 读取失败（{exc}）"}
     try:
         current = current_revision(engine)
     except OperationalError:

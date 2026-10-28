@@ -256,3 +256,47 @@ def test_doctor_reports_broken_identities(settings):
     items = _items_by_name(report)
     assert items["身份配置"]["ok"] is False
     assert "roles" in items["身份配置"]["detail"]
+
+
+# ---- PR-5：head_revision 读取失败 → 诊断项失败态（交付说明 §1.7 设防） ----
+
+def test_migrate_check_head_read_failure(engine, monkeypatch):
+    """head_revision 抛异常（迁移脚本目录缺失/损坏等）→ 失败态字典而非裸异常。"""
+    import sys
+
+    mc = sys.modules["brflow.diagnostics.migrate_check"]
+
+    def _boom():
+        raise FileNotFoundError("migrations 目录缺失")
+
+    monkeypatch.setattr(mc, "head_revision", _boom)
+    r = migrate_check(engine)
+    assert r["ok"] is False and r["head"] is None and r["current"] is None
+    assert "head 读取失败" in r["mismatch_reason"]
+    assert "migrations 目录缺失" in r["mismatch_reason"]
+
+
+def test_doctor_head_read_failure_is_item_not_crash(settings, monkeypatch):
+    """doctor 对坏环境自身绝不抛（诊断模块边界）：head 读取失败降级为迁移版本
+    项失败（总体退出码依既有规则非 0），审计链按"未检查"计，不产生裸 traceback。"""
+    import sys
+
+    settings.data_root.mkdir(parents=True, exist_ok=True)
+    engine = make_engine(settings.db_url)
+    upgrade_to_head(engine)
+    engine.dispose()
+    _seed_identities(settings)
+    mc = sys.modules["brflow.diagnostics.migrate_check"]
+
+    def _boom():
+        raise RuntimeError("脚本目录损坏")
+
+    monkeypatch.setattr(mc, "head_revision", _boom)
+    report = doctor_report(settings)  # 不抛 = 无裸 traceback 的服务层前提
+    items = _items_by_name(report)
+    assert items["迁移版本"]["ok"] is False
+    assert "head 读取失败" in items["迁移版本"]["detail"]
+    assert "脚本目录损坏" in items["迁移版本"]["detail"]
+    assert items["审计链"]["ok"] is False
+    assert "未检查" in items["审计链"]["detail"]
+    assert not all(i["ok"] for i in report)

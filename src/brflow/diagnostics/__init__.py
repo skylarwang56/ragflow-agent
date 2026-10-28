@@ -89,7 +89,10 @@ def doctor_report(settings: Settings) -> list[dict]:
             else:
                 items.append(_item("迁移版本", False,
                                    r["mismatch_reason"] + "（SQLite 自测，不代表 MySQL 兼容）"))
-                items.append(_item("审计链", False, "未检查：迁移版本不一致"))
+                # head 读取失败与"版本落后"都属迁移检查未通过，但审计链未检查的原因不同
+                why = ("未检查：迁移版本读取失败" if r["head"] is None
+                       else "未检查：迁移版本不一致")
+                items.append(_item("审计链", False, why))
         finally:
             engine.dispose()
 

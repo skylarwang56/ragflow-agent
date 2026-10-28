@@ -256,7 +256,10 @@ def _cmd_migrate_db(args, settings) -> int:
     registry = load_identities(settings.identities_file)
     require_role(registry.actor(args.as_user), Role.VIEWER, Role.REVIEWER, Role.ADMIN)
     print("迁移库检查（SQLite 自测，不代表 MySQL 兼容）：")
-    print(f"- head：{head_revision()}")
+    try:
+        print(f"- head：{head_revision()}")
+    except Exception as exc:  # PR-5 设防：与 doctor 同一边界，坏安装不得裸崩
+        print(f"- head：读取失败（{exc}）")
     try:
         engine, _ = _open_validated_engine(settings)  # 组合根内部复用（同包私有约定）
     except BrflowError as exc:
