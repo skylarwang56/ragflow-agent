@@ -22,7 +22,8 @@ from pathlib import Path
 from .auth.service import can_see, load_identities, require_role
 from .bootstrap import _open_validated_engine, init_store, open_store, upgrade_store
 from .config import Settings, load_settings
-from .diagnostics import audit_chain_check, doctor_report
+from .diagnostics import (audit_chain_check, doctor_report,
+                          full_object_hash_check)
 from .diagnostics.migrate_check import migrate_check
 from .errors import BrflowError
 from .export.package import export_package
@@ -172,6 +173,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="迁移库检查（P0 仅 --check；结构升级用 brflow db upgrade）")
     sp.add_argument("--check", action="store_true",
                     help="检查库结构版本与代码 head 是否一致（SQLite 自测，不代表 MySQL 兼容）")
+    sp.add_argument("--full", action="store_true",
+                    help="随 --check 做全量逻辑复核：逐对象重算 content_hash 比对"
+                         "（大库耗时与对象数线性；不一致时指名对象版本）")
     sp.add_argument("--as-user", required=True)
 
     sub.add_parser("doctor", help="环境诊断：完整性/迁移版本/审计链/身份配置（逐项输出+总体结论）")
@@ -250,7 +254,8 @@ def _cmd_doctor(settings) -> int:
 
 def _cmd_migrate_db(args, settings) -> int:
     if not args.check:
-        print("migrate-db 目前仅提供 --check；结构升级请使用 brflow db upgrade。")
+        print("migrate-db 目前仅提供 --check（--full 需与 --check 同用）；"
+              "结构升级请使用 brflow db upgrade。")
         return 2
     # 先查身份后查数据；只读诊断 viewer 即可（spec §11.1 收口）
     registry = load_identities(settings.identities_file)
@@ -268,11 +273,24 @@ def _cmd_migrate_db(args, settings) -> int:
         return 1
     try:
         r = migrate_check(engine)
+        # 全量复核仅在快检一致时有意义（落后库的内容复核无从比对基线）
+        fr = (full_object_hash_check(engine)
+              if r["ok"] and args.full else None)
     finally:
         engine.dispose()
     print(f"- current：{r['current'] or '—'}")
     if r["ok"]:
         print(f"- 结果：一致（current={r['current']}，head={r['head']}）")
+        if fr is not None:
+            if fr["ok"]:
+                print(f"- 全量复核：一致（{fr['checked']} 个对象）")
+                return 0
+            print(f"- 全量复核：不一致（{len(fr['mismatches'])} 个对象内容哈希不符，"
+                  "只读报告，不自动修复）：", file=sys.stderr)
+            for m in fr["mismatches"]:
+                print(f"  - {m['object_id']} v{m['version']} 内容哈希不一致",
+                      file=sys.stderr)
+            return 1
         return 0
     print(f"- 结果：不一致（{r['mismatch_reason']}）", file=sys.stderr)
     return 1

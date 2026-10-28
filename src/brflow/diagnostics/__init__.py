@@ -17,9 +17,10 @@ from ..audit.service import AuditVerifier
 from ..config import Settings
 from ..errors import StorageCorruptError
 from ..storage.db import check_sqlite_integrity, make_engine
-from .migrate_check import migrate_check
+from .migrate_check import full_object_hash_check, migrate_check
 
-__all__ = ["audit_chain_check", "doctor_report", "migrate_check"]
+__all__ = ["audit_chain_check", "doctor_report", "full_object_hash_check",
+           "migrate_check"]
 
 
 def _item(item: str, ok: bool, detail: str) -> dict:

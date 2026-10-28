@@ -274,3 +274,31 @@ def test_read_and_audit_role_alignment(tmp_path):
     assert r.returncode == 0 and "一致" in r.stdout  # 只读诊断：viewer 可读
     r = run_cli(["migrate-db", "--as-user", "alice"], cwd=tmp_path)
     assert r.returncode == 2 and "db upgrade" in r.stdout  # P0 仅提供 --check
+
+
+# ---- PR-6：migrate-db --check --full 全量逻辑复核（交付说明 §1.1 收敛项） ----
+
+def test_migrate_db_full_check_detects_body_tamper(tmp_path):
+    w = _build_approved_world(tmp_path)
+    # 默认 --check 保持快检形态（无全量复核行，既有契约不破坏）
+    r = run_cli(["migrate-db", "--check", "--as-user", "alice"], cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "全量复核" not in r.stdout
+    # --full：真实管线世界（含关系快照的流程 v2）复核一致
+    r = run_cli(["migrate-db", "--check", "--full", "--as-user", "alice"], cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "全量复核：一致（" in r.stdout
+    # 篡改一对象正文字节 → 指名对象版本、rc=1、无裸 traceback
+    target = w.objs["登录系统（虚构）"]
+    con = sqlite3.connect(_db_file(tmp_path))
+    con.execute("UPDATE object_versions SET body=:b WHERE object_id=:o",
+                {"b": "被篡改正文（full-check 演示）", "o": target})
+    con.commit()
+    con.close()
+    r = run_cli(["migrate-db", "--check", "--full", "--as-user", "alice"], cwd=tmp_path)
+    assert r.returncode == 1
+    assert target in r.stderr and "内容哈希不一致" in r.stderr
+    assert "Traceback" not in r.stderr
+    # --full 不与 --check 同用 → rc 2（用法提示）
+    r = run_cli(["migrate-db", "--full", "--as-user", "alice"], cwd=tmp_path)
+    assert r.returncode == 2 and "--check" in r.stdout

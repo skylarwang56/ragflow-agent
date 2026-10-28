@@ -300,3 +300,60 @@ def test_doctor_head_read_failure_is_item_not_crash(settings, monkeypatch):
     assert items["审计链"]["ok"] is False
     assert "未检查" in items["审计链"]["detail"]
     assert not all(i["ok"] for i in report)
+
+
+# ---- PR-6：--full 全量逻辑复核（交付说明 §1.1 收敛项） ----
+
+def _seed_full_check_world(settings, engine):
+    """runner 口径直插：1 资产 + 1 步骤（配图计入哈希）+ 1 流程（关系快照计入哈希）。"""
+    from brflow.hashing import canonical_hash, object_content_payload
+    from brflow.models.assets import Asset
+    from brflow.models.enums import AssetOrigin, ObjectType, ReviewState
+    from brflow.models.objects import ObjectVersion
+    from brflow.models.relations import FlowStepRef
+    from brflow.storage import ids
+    from brflow.storage.repo import Store
+
+    store = Store(engine, settings)
+    sha = "a" * 64
+    store.insert_asset(Asset(asset_id="ast_fullcheck", rel_path="fullcheck.svg",
+                             sha256=sha, byte_size=10, origin=AssetOrigin.SIMULATED,
+                             access_labels=["general"]))
+    s1 = ObjectVersion(object_id=ids.new_object_id(), version=1, otype=ObjectType.STEP,
+                       title="复核步骤（虚构）", body="复核正文（虚构）",
+                       image_refs=["ast_fullcheck"], applicability={}, source_refs=[],
+                       access_labels=["general"], review_state=ReviewState.APPROVED)
+    store.insert_object(s1, canonical_hash(object_content_payload(s1, {"ast_fullcheck": sha})))
+    fid = ids.new_object_id()
+    rels = [FlowStepRef(flow_object_id=fid, flow_version=1, step_object_id=s1.object_id,
+                        step_version=1, position=1, conditions={})]
+    flow = ObjectVersion(object_id=fid, version=1, otype=ObjectType.PROCESS,
+                         title="复核流程（虚构）", body="流程正文（虚构）", image_refs=[],
+                         applicability={}, source_refs=[], access_labels=["general"],
+                         review_state=ReviewState.APPROVED)
+    store.insert_object(flow, canonical_hash(object_content_payload(
+        flow, {}, relation_snapshot=[r.model_dump() for r in rels])))
+    store.replace_flow_relations(fid, 1, rels)
+    return s1, flow
+
+
+def test_full_object_hash_check_consistent_reports_count(settings, engine):
+    from brflow.diagnostics.migrate_check import full_object_hash_check
+
+    _seed_full_check_world(settings, engine)
+    r = full_object_hash_check(engine)
+    assert r["ok"] is True and r["checked"] == 2 and r["mismatches"] == []
+
+
+def test_full_object_hash_check_names_tampered_object(settings, engine):
+    """篡改一对象正文字节（存储值与重算哈希脱钩）→ 指名该对象版本，只读不修复。"""
+    import sqlalchemy as sa
+    from brflow.diagnostics.migrate_check import full_object_hash_check
+
+    s1, _flow = _seed_full_check_world(settings, engine)
+    with engine.begin() as conn:
+        conn.execute(sa.text("UPDATE object_versions SET body=:b WHERE object_id=:o"),
+                     {"b": "被篡改正文（演示）", "o": s1.object_id})
+    r = full_object_hash_check(engine)
+    assert r["ok"] is False and r["checked"] == 2
+    assert {"object_id": s1.object_id, "version": 1} in r["mismatches"]

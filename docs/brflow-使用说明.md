@@ -232,6 +232,7 @@ brflow query step obj_7f571cdf --as-user carol
 brflow audit verify --as-user alice        # 审计链校验（admin）
 brflow doctor                              # 环境诊断聚合（无需身份）
 brflow migrate-db --check --as-user alice  # 迁移版本检查
+brflow migrate-db --check --full --as-user alice  # 快检 + 全量逻辑复核（逐对象重算 content_hash；大库耗时与对象数线性）
 ```
 
 ```
