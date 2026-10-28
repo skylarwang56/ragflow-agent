@@ -9,7 +9,7 @@ from brflow.models.enums import (AssetOrigin, FindingKind, FindingResolution,
 from brflow.models.objects import ObjectVersion
 from brflow.models.relations import FlowStepRef
 from brflow.models.review import Finding
-from brflow.models.tasks import AdapterCall, BuildTask, Checkpoint, CheckpointItem
+from brflow.models.tasks import AdapterCall, BuildTask
 from brflow.storage import ids
 from brflow.storage.db import make_engine
 from brflow.storage.repo import Store
@@ -100,19 +100,14 @@ def test_task_acquire_and_executor_commit(store):
     assert store.commit_as_executor("task_1", token2, "processing", {"checkpoint": {"stage": "vision"}}) is True
 
 
-def test_update_task_roundtrip(store):
-    t = BuildTask(task_id="task_2", status=TaskStatus.NEW, created_by="alice",
-                  checkpoint=Checkpoint(stage="parse", input_fingerprint="fp"))
-    store.create_task(t)
-    t2 = t.model_copy(update={
-        "status": TaskStatus.PENDING_REVIEW,
-        "checkpoint": Checkpoint(stage="vision", input_fingerprint="fp",
-                                 items=[CheckpointItem(key="img:a", status="done", result_ref="und_1")]),
-    })
-    store.update_task(t2)
-    got = store.get_task("task_2")
-    assert got.status == TaskStatus.PENDING_REVIEW
-    assert got.checkpoint.items[0].key == "img:a" and got.checkpoint.items[0].result_ref == "und_1"
+def test_update_task_removed(store):
+    """PR-5（交付说明 §1.7a）：整行无条件更新绕过 run_token 并发保护与状态机，
+    已从存储契约（Protocol）与实现一并移除（零生产调用）；钉住不被重新引入。"""
+    from brflow.repositories.base import Store as StoreProtocol
+    from brflow.storage.repo import Store as StoreImpl
+
+    assert not hasattr(StoreProtocol, "update_task")
+    assert not hasattr(StoreImpl, "update_task")
 
 
 def test_review_binding_idempotent(store):

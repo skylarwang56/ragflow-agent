@@ -331,9 +331,11 @@ def test_unresolvable_draft_pair_subject_defaults_to_deny(env, tmp_path):
 
 
 def test_malformed_stage_results_defaults_to_deny(env, tmp_path):
-    """F1 加固（复审建议项）：stage_results["text:drafts"] 为非 dict 真值
-    （畸形持久化数据）→ 统一转 PermissionDeniedError 默认拒绝，
-    不逃逸 AttributeError 破坏错误契约；finding 状态零更新。"""
+    """F1 加固（P1 PR-2 后语义收窄为历史行）：subject_labels 为 NULL 的
+    历史行（迁移 0003 前落库）+ stage_results["text:drafts"] 畸形 → 统一转
+    PermissionDeniedError 默认拒绝，不逃逸 AttributeError；finding 状态零更新。
+    （持久化映射完好的新 finding 不再依赖 stage_results——见
+    test_report_findings_acl::test_draft_pair_resolvable_after_stage_results_loss。）"""
     store, engine, _, registry = env
     finding = _build_restricted_pair_task(store, engine, registry, tmp_path,
                                           "task_wp2_f1d")
@@ -342,6 +344,9 @@ def test_malformed_stage_results_defaults_to_deny(env, tmp_path):
             "UPDATE build_tasks SET stage_results=:s WHERE id=:t"),
             {"s": json.dumps({"text:drafts": "corrupted"}),
              "t": finding.task_id})
+        conn.execute(text(
+            "UPDATE findings SET subject_labels=NULL WHERE id=:i"),
+            {"i": finding.finding_id})
     with pytest.raises(PermissionDeniedError):
         resolve(store, engine, registry.actor("bob"), finding.finding_id,
                 FindingResolution.KEEP_BOTH)

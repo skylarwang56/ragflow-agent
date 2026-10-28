@@ -19,8 +19,12 @@ class Finding(BaseModel):
     task_id: str
     kind: FindingKind
     severity: FindingSeverity
-    subject_type: str  # object | asset | flow
+    subject_type: str  # object | asset | flow | draft
     subject_id: str
     subject_version: int | None = None
+    # 主体引用资源的标签映射（P1 PR-2 持久化，F1 断链长期方案）：
+    # 每个被引用资源一项（draft 配对为两项）。历史行为 NULL → 读取侧回退
+    # stage_results 现场解析；畸形结构按"主体不可解析"默认拒绝。
+    subject_labels: list | None = None
     evidence: dict = {}
     resolution: FindingResolution = FindingResolution.OPEN

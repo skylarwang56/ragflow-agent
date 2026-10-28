@@ -55,7 +55,7 @@ from sqlalchemy import text
 
 from .. import __version__
 from ..audit.service import append_event
-from ..auth.service import load_identities, require_role
+from ..auth.service import can_see, load_identities, require_role
 from ..errors import (ArtifactError, BlockedByFindingsError, BrflowError,
                       ExportInconsistentError, StateTransitionError)
 from ..hashing import canonical_hash, canonical_json, sha256_hex
@@ -307,6 +307,20 @@ def _export(store, engine, settings, actor, task_id: str, task, scope_override) 
     ready_snaps = _ready_package_snapshots(store, engine, task_id)
     latest = ready_snaps[-1] if ready_snaps else None
     requested_scope = _requested_scope(task, scope_override)
+
+    # 1.5 资源级 ACL（P1 PR-3，交付说明 §1.7a，2026-10-28 用户确认口径）：
+    # 范围内对象逐一可见性判定，任一不可见 → 阻断导出并指名——不静默剔除，
+    # 闭包完整性优先（与 F2 一致）。对象不存在交由一致性校验指名，此处不重复。
+    invisible = []
+    for oid in sorted(requested_scope):
+        obj = store.get_object(oid, requested_scope[oid])
+        if obj is not None and not can_see(actor, obj.access_labels):
+            invisible.append(f"{oid} v{requested_scope[oid]}"
+                             f"（标签 {obj.access_labels}）")
+    if invisible:
+        raise ExportInconsistentError(
+            "导出范围含调用者不可见的对象，权限默认拒绝（不静默剔除，闭包完整性优先）："
+            + "；".join(invisible))
 
     # 5（前置判定）. 审核边界：exported 且请求范围 ≠ 最近成功快照业务范围 → 回待审核
     if task.status == TaskStatus.EXPORTED and latest is not None:

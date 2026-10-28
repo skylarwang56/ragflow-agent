@@ -346,22 +346,6 @@ class Store:
             return None
         return t.stage_results.get(key)
 
-    def update_task(self, t: BuildTask) -> None:
-        """整行无条件更新（含 status）。
-
-        仅供测试 roundtrip 与诊断使用——业务代码一律不得调用：
-        状态推进必须走 state_machine.transition / transition_in_conn，
-        执行者提交必须走 commit_as_executor，否则绕过 run_token 并发保护。
-        """
-        with self.engine.begin() as conn:
-            conn.execute(build_tasks.update().where(
-                build_tasks.c.id == t.task_id).values(
-                status=t.status.value, run_token=t.run_token, generation=t.generation,
-                checkpoint=t.checkpoint.model_dump() if t.checkpoint else None,
-                stage_results=t.stage_results,
-                input_fingerprint=t.input_fingerprint, config_snapshot=t.config_snapshot,
-                document_ids=t.document_ids, scope=t.scope, updated_at=utc_now_iso()))
-
     def update_task_in_conn(self, conn, task_id: str, token: str, expected_status: str,
                             patch: dict) -> None:
         """在调用方事务内按 run_token 条件更新任务（Task 11 checks 阶段：
@@ -492,6 +476,7 @@ class Store:
             id=f.finding_id, task_id=f.task_id, kind=f.kind.value,
             severity=f.severity.value, subject_type=f.subject_type,
             subject_id=f.subject_id, subject_version=f.subject_version,
+            subject_labels=f.subject_labels,
             evidence=f.evidence, resolution=f.resolution.value,
             created_at=utc_now_iso()))
         return f.finding_id
@@ -514,6 +499,7 @@ class Store:
         return Finding(finding_id=row["id"], task_id=row["task_id"], kind=row["kind"],
                        severity=row["severity"], subject_type=row["subject_type"],
                        subject_id=row["subject_id"], subject_version=row["subject_version"],
+                       subject_labels=row["subject_labels"],
                        evidence=row["evidence"], resolution=row["resolution"])
 
     def resolve_finding(self, finding_id: str, resolution, actor: str, at: str) -> None:

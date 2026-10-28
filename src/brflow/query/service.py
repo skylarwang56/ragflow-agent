@@ -2,7 +2,11 @@
 流程展开与去重、完整性缺项、ACL 占位/拒绝。
 
 语义（spec §10、AGENTS.md §4）：
-- formal 恒空集：P0 无发布通道（发布属 P2+），先于一切读取返回空集+原因；
+- formal 只服务已发布且可见（P1 资源级过滤钩子，交付说明 §1.6）：无已发布版本
+  （含对象不存在）→ 空集+原因，不区分存在性（formal 通道不可探测未发布内容）；
+  已发布但不可见 → 空集+过滤计数；已发布且可见 → 单版本载荷；多个已发布版本
+  → 请求澄清。流程展开（步骤/完整性）属 P2：flow formal 为流程对象级视图。
+  当前无发布通道，库内无 PUBLISHED 行，formal 实际仍恒空集+原因；
 - 只读已发布：P0 模拟下 approved 即可检索——选版候选 = approved 且 can_see；
 - 版本锁定：流程展开按 flow_steps 关系快照锁定 (step_object_id, step_version)，
   不取最新（案例 H：步骤出 v2 后流程 v1 仍返回锁定的 v1 内容）；
@@ -15,8 +19,8 @@
   与 T14 报告同一措辞；计划测试断言占位不含 object_id 键，故不采用报告的
   "object_id": None 形状）；配图按资产标签二次过滤；
 - 角色门禁（R6 修复）：query_flow/query_step 入口统一要求 viewer/reviewer/admin
-  （roles=[] 的已配置身份一律拒），先于 formal 短路——双条件判定（角色允许动作
-  且 资源可见）不依赖身份配置恰好总是有角色；
+  （roles=[] 的已配置身份一律拒），先于任何模式/任何对象读取——双条件判定（角色
+  允许动作 且 资源可见）不依赖身份配置恰好总是有角色；
 - 完整性：check_flow_completeness 生成缺项（no_permission 不泄漏步骤 ID）；
   complete=False 时附中文提示——命中部分步骤不代表流程完整（AGENTS.md §4，
   计划输出结构未含该提示字段，实现者补充 note，已在实现记录注明）；
@@ -38,16 +42,65 @@ _FORMAL_REASON = "P0 无发布能力：formal 模式只返回已发布内容，�
 def _require_read_role(actor) -> None:
     """查询入口统一角色门禁（R6 修复）：viewer/reviewer/admin 皆可读，roles=[] 拒。
 
-    必须先于 formal 短路：'角色允许动作 且 资源可见'的双条件判定不因查询模式
-    绕过——无任何角色的已配置身份不得读取知识内容，包括恒空集的 formal 通道
-    （契约入口共用本服务，自动获得同一门禁）。
+    必须先于 formal/preview 的任何对象读取：'角色允许动作 且 资源可见'的双条件
+    判定不因查询模式绕过——无任何角色的已配置身份不得读取知识内容，包括空集
+    形态的 formal 通道（契约入口共用本服务，自动获得同一门禁）。
     """
     require_role(actor, Role.VIEWER, Role.REVIEWER, Role.ADMIN)
 
 
-def _formal_result() -> dict:
-    """formal 短路：恒空集 + 原因（不做任何对象读取，避免时序差异）。"""
+_FORMAL_REASON = "P0 无发布能力：formal 模式只返回已发布内容，当前为空集"
+_FORMAL_FILTERED_REASON = "目标存在已发布内容，但当前身份不可见，已按权限过滤"
+
+
+def _formal_empty() -> dict:
+    """formal 空集形态：CLI 渲染与契约均按 results==[]+reason 识别（保持兼容）。"""
     return {"complete": False, "results": [], "reason": _FORMAL_REASON}
+
+
+def _formal_filtered(count: int) -> dict:
+    """formal 过滤形态：计数透明、证据过滤（与 findings ACL 同一语义）。
+
+    不回显目标 ID/标题：调用方之外的任何信息都不出现，filtered_count 只说明
+    被权限挡下的已发布版本数。
+    """
+    return {"complete": False, "results": [],
+            "reason": _FORMAL_FILTERED_REASON, "filtered_count": count}
+
+
+def _formal_object_view(store, actor, obj_id: str, version: int | None = None) -> dict:
+    """formal 单对象视图（P1 资源级过滤钩子，交付说明 §1.6）：只服务已发布且可见。
+
+    - 无已发布版本（含对象不存在/显式版本未发布）→ 空集+原因：不区分这些情形，
+      formal 不可探测未发布内容的存在性（与恒空集时代同一零探测防线）；
+    - 已发布但当前身份不可见 → 空集+filtered_count；
+    - 恰一已发布且可见 → 单版本载荷（复用 preview 对象载荷与配图二次过滤）；
+    - 多个已发布且可见 → AmbiguousVersionError（候选已过 ACL，请求澄清，
+      AGENTS.md §4）；显式 version 指定时按该版本服务，不消歧。
+
+    候选取 PUBLISHED 而非 APPROVED：approved ≠ published（spec D8），preview 与
+    formal 是两套内容通道。流程展开（步骤/完整性）属 P2：query_flow 的 formal
+    为流程对象级视图，不含 order/objects。
+    """
+    if version is not None:
+        v = store.get_object(obj_id, version)
+        if v is None or v.review_state != ReviewState.PUBLISHED:
+            return _formal_empty()
+        if not can_see(actor, v.access_labels):
+            return _formal_filtered(1)
+        return {"complete": True, "results": [_object_payload(store, actor, v)]}
+    versions = store.list_versions(obj_id)
+    published = [v for v in versions if v.review_state == ReviewState.PUBLISHED]
+    if not published:
+        return _formal_empty()
+    visible = [v for v in published if can_see(actor, v.access_labels)]
+    if not visible:
+        return _formal_filtered(len(published))
+    if len(visible) > 1:
+        raise AmbiguousVersionError(
+            f"对象 {obj_id} 存在多个已发布版本，请指定版本后重试",
+            candidates=[{"version": v.version, "title": v.title} for v in visible])
+    return {"complete": True, "results": [_object_payload(store, actor, visible[0])]}
 
 
 def _select_version(store, actor, obj_id: str, version: int | None = None,
@@ -124,16 +177,18 @@ def query_flow(store, actor, flow_id: str, version: int | None = None,
                mode: str = "preview") -> dict:
     """流程查询：按 flow_steps 关系快照展开步骤（position 有序）。
 
-    formal → 恒空集 + 原因；preview → 流程对象选版（显式 version 校验批准+可见，
-    否则恰一合格版本）→ 逐步骤批准+可见判定（不可见 → 占位）→ 完整性缺项清单。
+    formal → 流程对象级视图（_formal_object_view：已发布且可见才返回载荷，
+    不展开步骤——流程展开属 P2）；preview → 流程对象选版（显式 version 校验
+    批准+可见，否则恰一合格版本）→ 逐步骤批准+可见判定（不可见 → 占位）→
+    完整性缺项清单。
     返回 {mode, flow, objects: {obj_id@ver: payload}（去重集合）, order: [refs],
-    complete, missing[, note]}。
-    R6：入口统一角色门禁（viewer+，先于 formal 短路）。
+    complete, missing[, note]}（formal 为 _formal_object_view 形态）。
+    R6：入口统一角色门禁（viewer+，先于任何对象读取）。
     """
     _check_mode(mode)
     _require_read_role(actor)
     if mode == "formal":
-        return _formal_result()
+        return _formal_object_view(store, actor, flow_id, version)
     flow = _select_version(store, actor, flow_id, version)
     rels = store.get_flow_relations(flow_id, flow.version)  # 关系快照锁定，不取最新
 
@@ -190,12 +245,14 @@ def query_step(store, actor, step_id: str, version: int | None = None,
     显式 flow_version 不免检），再取该流程关系上的 position/conditions 作为前置
     （版本按关系锁定，可消歧）；related_flows = 该步骤版本被哪些已批准且可见的
     流程引用（含各自 position/conditions），是共享步骤合并视图去重的载体。
-    R6：入口统一角色门禁（viewer+，先于 formal 短路）。
+    formal → 对象级视图（_formal_object_view）；in_flow/flow_version 仅 preview
+    消费（formal 流程上下文与展开属 P2）。
+    R6：入口统一角色门禁（viewer+，先于任何对象读取）。
     """
     _check_mode(mode)
     _require_read_role(actor)
     if mode == "formal":
-        return _formal_result()
+        return _formal_object_view(store, actor, step_id, version)
     step = _select_version(store, actor, step_id, version, in_flow, flow_version)
     result: dict = {
         "mode": mode,

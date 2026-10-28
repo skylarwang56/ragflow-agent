@@ -1,27 +1,38 @@
 """迁移库检查（计划 Task 18）。
 
-偏离注明：计划原文为"全表 JSON 导出 + 计数与逐对象 hash 复核"（spec §5.2 的
-migrate-db 语义）。本任务简报将 P0 ``--check`` 的核心语义收敛为**迁移版本三态
-检查**（未初始化 / 落后 / 一致）；全量导出复核不在本轮实现（遗留项记录于交付
-说明）。"SQLite 自测，不代表 MySQL 兼容"的声明由 CLI 呈现层附加。
+P0 ``--check`` 核心语义为**迁移版本检查**（head 读取失败 / 未初始化 / 落后 /
+一致）。P1 PR-6 增 ``--full`` 全量逻辑复核（交付说明 §1.1 收敛项）：逐对象按
+内容白名单重算 content_hash 与存储值比对；默认 ``--check`` 维持快检，不破坏
+既有契约。"SQLite 自测，不代表 MySQL 兼容"的声明由 CLI 呈现层附加。
 """
+import sqlalchemy as sa
 from sqlalchemy.exc import OperationalError
 
+from ..hashing import canonical_hash, object_content_payload
+from ..models.objects import ObjectVersion
+from ..models.relations import FlowStepRef
 from ..storage.schema import current_revision, head_revision
+from ..storage.tables import assets, flow_steps, object_versions
 
 _UNINITIALIZED_TABLE = "库未初始化（缺少迁移版本表）：请先运行 brflow init"
 _UNINITIALIZED_ROW = "库未初始化（无迁移版本记录）：请先运行 brflow init"
 
 
 def migrate_check(engine) -> dict:
-    """三态检查，返回 ``{ok, current, head, mismatch_reason}``：
+    """迁移版本检查，返回 ``{ok, current, head, mismatch_reason}``：
 
+    - head 读取失败（迁移脚本目录缺失/损坏等）→ ok=False + "head 读取失败"
+      （PR-5 设防：诊断边界自身不抛，doctor/migrate-db 渲染层按失败项呈现）；
     - 库未初始化（无 alembic_version 表或无版本记录）→ ok=False + init 提示
       （复用 T17 open_store/upgrade_store 的守卫语义文案）；
     - 版本落后（current != head）→ ok=False，指名 current 与 head；
     - 一致 → ok=True，mismatch_reason=None。
     """
-    head = head_revision()
+    try:
+        head = head_revision()
+    except Exception as exc:  # 诊断边界：坏安装/坏脚本目录不得裸崩（交付说明 §1.7）
+        return {"ok": False, "current": None, "head": None,
+                "mismatch_reason": f"迁移版本：head 读取失败（{exc}）"}
     try:
         current = current_revision(engine)
     except OperationalError:
@@ -35,3 +46,50 @@ def migrate_check(engine) -> dict:
                 "mismatch_reason": (f"库结构版本落后（当前 {current}，代码需要 {head}）："
                                     "请运行 brflow db upgrade")}
     return {"ok": True, "current": current, "head": head, "mismatch_reason": None}
+
+
+def full_object_hash_check(engine) -> dict:
+    """全量逻辑复核（PR-6）：逐对象重算 content_hash 并与存储值比对。
+
+    口径与 runner/revision 一致（object_content_payload）：图片引用落为登记的
+    资产哈希（assets.sha256，不重读文件——本检查复核"对象逻辑内容 ↔ 存储哈希"
+    一致性，资产文件级完整性属备份/快照职责）；仅流程对象计入关系快照，快照按
+    position 排序（与 revise_flow 读路径同序）。只读、不修复；不一致时指名
+    (object_id, version)，不猜测原因。大库耗时与对象数线性（全表重算），
+    性能注记见版本文档。
+    """
+    with engine.connect() as conn:
+        asset_hashes = dict(conn.execute(
+            sa.select(assets.c.id, assets.c.sha256)).all())
+        rel_rows = conn.execute(sa.select(
+            flow_steps.c.flow_object_id, flow_steps.c.flow_version,
+            flow_steps.c.step_object_id, flow_steps.c.step_version,
+            flow_steps.c.position, flow_steps.c.conditions,
+        ).order_by(flow_steps.c.position)).mappings().all()
+        obj_rows = conn.execute(sa.select(object_versions)).mappings().all()
+
+    snapshots: dict[tuple[str, int], list[dict]] = {}
+    for r in rel_rows:
+        ref = FlowStepRef(flow_object_id=r["flow_object_id"],
+                           flow_version=r["flow_version"],
+                           step_object_id=r["step_object_id"],
+                           step_version=r["step_version"],
+                           position=r["position"], conditions=r["conditions"])
+        snapshots.setdefault((r["flow_object_id"], r["flow_version"]),
+                             []).append(ref.model_dump())
+
+    mismatches: list[dict] = []
+    for row in obj_rows:
+        v = ObjectVersion(
+            object_id=row["object_id"], version=row["version"], otype=row["otype"],
+            title=row["title"], body=row["body"], image_refs=row["image_refs"],
+            applicability=row["applicability"], source_refs=row["source_refs"],
+            access_labels=row["access_labels"], review_state=row["review_state"],
+            revision_of=row["revision_of"])
+        payload = object_content_payload(
+            v, asset_hashes,
+            relation_snapshot=(snapshots.get((v.object_id, v.version))
+                               if v.otype.value == "process" else None))
+        if canonical_hash(payload) != row["content_hash"]:
+            mismatches.append({"object_id": v.object_id, "version": v.version})
+    return {"ok": not mismatches, "checked": len(obj_rows), "mismatches": mismatches}

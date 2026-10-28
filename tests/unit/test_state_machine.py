@@ -46,3 +46,40 @@ def test_invalid_transition_rejected(settings):
     store.create_task(BuildTask(task_id="task_10", status=TaskStatus.NEW, created_by="alice"))
     with pytest.raises(StateTransitionError):
         assert_can_transition("new", "exported")  # 不在转换表
+
+
+# ---- PR-8：transition 状态推进与审计事件同事务（交付说明 §1.6(b) 收敛，评估见 docs/1.1.0.0） ----
+
+def test_transition_audit_failure_rolls_back_status(settings, monkeypatch):
+    """审计事件写入失败 → 状态推进同事务回滚：不出现"状态已变更而审计缺失"，
+    也不出现"状态已提交却向调用方报错"的失败语义倒置。"""
+    import sys
+
+    import sqlalchemy as sa
+
+    sm = sys.modules["brflow.pipeline.state_machine"]
+    settings.data_root.mkdir(parents=True, exist_ok=True)  # 前序约定：先建测试目录
+    engine = make_engine(f"sqlite:///{settings.data_root / 'sm3.sqlite3'}")
+    upgrade_to_head(engine)
+    store = Store(engine, settings)
+    store.create_task(BuildTask(task_id="task_r1", status=TaskStatus.NEW, created_by="alice"))
+    _, token = acquire(store, "task_r1", {"new"}, None)
+
+    def _boom(conn, **kwargs):
+        raise RuntimeError("审计写入失败（故障注入）")
+
+    monkeypatch.setattr(sm, "append_event", _boom)
+    with pytest.raises(RuntimeError):
+        transition(store, engine, "task_r1", token, "processing", "failed",
+                   actor="alice")
+    # 状态未变（同事务回滚），审计表无新行
+    assert store.get_task("task_r1").status == TaskStatus.PROCESSING
+    with engine.connect() as conn:
+        n = conn.execute(sa.text(
+            "SELECT COUNT(*) FROM audit_events WHERE entity_id='task_r1'")).scalar()
+    assert n == 0
+    # 故障排除后同调用重试成功（无半程残留阻塞）
+    monkeypatch.undo()
+    ok = transition(store, engine, "task_r1", token, "processing", "failed",
+                    actor="alice")
+    assert ok.status == TaskStatus.FAILED

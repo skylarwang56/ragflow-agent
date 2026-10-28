@@ -80,7 +80,7 @@ def test_upgrade_0001_legacy_db_gains_prev_hash_unique_index(tmp_path):
         assert current_revision(engine) == "0001"
         assert not _prev_hash_protected(engine)  # 前提：旧库确实无保护
         upgrade_to_head(engine)
-        assert current_revision(engine) == head_revision() == "0002"
+        assert current_revision(engine) == head_revision()
         assert _prev_hash_protected(engine)
         # 升级后审计链正常工作
         with engine.begin() as conn:
@@ -168,7 +168,7 @@ def test_upgrade_clears_residual_staging_table(tmp_path):
             conn.exec_driver_sql(
                 "CREATE TABLE audit_events_new (event_id VARCHAR PRIMARY KEY)")
         upgrade_to_head(engine)
-        assert current_revision(engine) == head_revision() == "0002"
+        assert current_revision(engine) == head_revision()
         names = set(inspect(engine).get_table_names())
         assert "audit_events" in names and "audit_events_new" not in names
         assert _prev_hash_protected(engine)

@@ -17,9 +17,10 @@ from ..audit.service import AuditVerifier
 from ..config import Settings
 from ..errors import StorageCorruptError
 from ..storage.db import check_sqlite_integrity, make_engine
-from .migrate_check import migrate_check
+from .migrate_check import full_object_hash_check, migrate_check
 
-__all__ = ["audit_chain_check", "doctor_report", "migrate_check"]
+__all__ = ["audit_chain_check", "doctor_report", "full_object_hash_check",
+           "migrate_check"]
 
 
 def _item(item: str, ok: bool, detail: str) -> dict:
@@ -89,7 +90,10 @@ def doctor_report(settings: Settings) -> list[dict]:
             else:
                 items.append(_item("迁移版本", False,
                                    r["mismatch_reason"] + "（SQLite 自测，不代表 MySQL 兼容）"))
-                items.append(_item("审计链", False, "未检查：迁移版本不一致"))
+                # head 读取失败与"版本落后"都属迁移检查未通过，但审计链未检查的原因不同
+                why = ("未检查：迁移版本读取失败" if r["head"] is None
+                       else "未检查：迁移版本不一致")
+                items.append(_item("审计链", False, why))
         finally:
             engine.dispose()
 

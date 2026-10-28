@@ -6,11 +6,13 @@
 
 与计划测试代码的偏离（以落地代码为准，均已在实现记录注明）：
 - 计划第 3 用例预期 carol 查询受限步骤 raise PermissionDeniedError；落地 Task 16
-  的 formal 在任何对象读取之前短路返回空集（"不做任何对象读取，避免时序差异"），
-  且契约层明确不做自然语言意图解析（计划自身声明"固定测试指令，非自然语言理解"），
-  无法从 message="受限步骤" 定位目标资源 → 改为断言：carol 同样得到 formal 空集，
-  且响应不含受限步骤 ID/标题。按资源 ACL 拒绝已由案例 G 的查询服务测试钉住
-  （preview 通道）；formal 通道的按资源 ACL 属 P1+（formal 真实服务内容时）。
+  的 formal 曾在任何对象读取之前短路返回空集，且契约层明确不做自然语言意图解析
+  （计划自身声明"固定测试指令，非自然语言理解"），无法从 message="受限步骤"
+  定位目标资源 → 改为断言：carol 同样得到 formal 空集，且响应不含受限步骤
+  ID/标题。P1 PR-4 起 formal 为按对象资源级过滤视图（不可见已发布内容 →
+  空集+计数）：契约占位空串目标无已发布版本，仍解析为空集形态，断言不变。
+  按资源 ACL：preview 由案例 G 的查询服务测试钉住；formal 过滤由
+  tests/unit/test_query_service.py 用例 5b 钉住。
 - mallory 用例：UnknownIdentityError 实际由 registry.actor("mallory") 在参数构造
   处抛出（auth T6 默认拒绝），handle_invoke 收到的 actor 恒为已解析身份。
 - MockTransport：依赖白名单无 httpx/respx（也不新增网络依赖）→ 自造 stdlib
@@ -165,8 +167,8 @@ def test_contract_identity_checks(env_contract_world):
     with pytest.raises(UnknownIdentityError, match="未配置身份"):
         handle_invoke(store, InvokeRequest(message="x", thread_id="t", user_id="mallory"),
                       actor=registry.actor("mallory"))
-    # 偏离注明（见模块 docstring）：formal 先于对象读取短路 → carol 不触发按资源
-    # PermissionDeniedError；契约层保证受限内容零泄漏（案例 G 已钉住 preview ACL）
+    # formal 按对象过滤（P1 PR-4）：占位空串目标无已发布版本 → 空集+原因；
+    # 契约层保证受限内容零泄漏（preview ACL 见案例 G，formal 过滤见用例 5b）
     resp = handle_invoke(store, InvokeRequest(message="受限步骤", thread_id="t", user_id="carol"),
                          actor=registry.actor("carol"))
     payload = json.loads(resp.content)

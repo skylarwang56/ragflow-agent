@@ -4,7 +4,8 @@
 - 角色：viewer/reviewer/admin 皆可（报告用于查看问题）；先查角色再查数据（默认拒绝）；
 - 对象清单按 can_see 过滤：不可见 → 占位 {"object_id": None, "note": "无权限（已过滤）"}，
   不泄漏 ID/标题/版本；对象不存在的范围项同样按占位处理；
-- Findings 全量（含 evidence）——计划 Interface 明确报告含完整检查发现；
+- Findings：计数与类型全量透明；主体标识与 evidence 按被引用资源 ACL 过滤为
+  占位（P1 PR-2 口径，2026-10-28 用户确认），主体不可解析同占位处理；
 - HTML：单文件零外部引用（无 CDN/外链 CSS/JS/script），全部资料内容经 html.escape；
 - 写出走 Task 13 文件协议（kind="report"，文件名 report.html|md|json）；
   不改变任务状态；快照 manifest 记报告数据 + manifest_hash；
@@ -20,6 +21,7 @@ from ..auth.service import can_see, require_role
 from ..errors import BrflowError
 from ..hashing import canonical_hash
 from ..models.enums import Role
+from ..review.findings_acl import participant_labels
 from ..storage import ids
 from ..util import utc_now_iso
 from .files import write_artifact
@@ -42,10 +44,20 @@ def _collect(store, task_id: str, actor) -> dict:
         visible_ids.append(oid)
         objects.append({"object_id": oid, "version": ver, "otype": obj.otype.value,
                         "title": obj.title, "review_state": obj.review_state.value})
-    findings = [{"id": f.finding_id, "kind": f.kind.value, "severity": f.severity.value,
-                 "subject_type": f.subject_type, "subject": f.subject_id,
-                 "resolution": f.resolution.value, "evidence": f.evidence}
-                for f in store.findings_for_task(task_id)]
+    findings = []
+    for f in store.findings_for_task(task_id):
+        # P1 PR-2 口径：计数与类型对 viewer+ 透明；主体标识与证据按被引用
+        # 资源的 ACL 过滤为占位（不泄漏 ID/标题/内容）。主体不可解析按不可见
+        # 处理（展示路径占位、消解路径默认拒绝，语义一致）。
+        base = {"id": f.finding_id, "kind": f.kind.value, "severity": f.severity.value,
+                "subject_type": f.subject_type, "resolution": f.resolution.value}
+        labels = participant_labels(store, f)
+        if labels is not None and all(can_see(actor, list(ls)) for ls in labels):
+            findings.append({**base, "subject": f.subject_id, "evidence": f.evidence})
+        else:
+            findings.append({**base, "subject": None,
+                             "subject_note": "涉及不可见资源，已过滤",
+                             "evidence": {"note": "证据已按权限过滤"}})
     reviews = [{"object_id": r.object_id, "version": r.version,
                 "decision": r.decision.value, "reviewer": r.reviewer,
                 "decided_at": r.decided_at}
