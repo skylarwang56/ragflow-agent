@@ -19,6 +19,10 @@ def _is_corruption(exc: BaseException) -> bool:
 def _sqlite_connect(dbapi_conn, _record):
     cur = dbapi_conn.cursor()
     cur.execute("PRAGMA foreign_keys=ON")
+    # web 服务多线程并发写（TaskManager 后台线程 + HTTP 线程池）：SQLite 写锁
+    # 忙等 5s 再报错，避免瞬时锁冲突直接 OperationalError（database is locked）。
+    # CLI 单线程路径行为不变（等待上限只在真正争锁时生效）。
+    cur.execute("PRAGMA busy_timeout=5000")
     cur.close()
 
 

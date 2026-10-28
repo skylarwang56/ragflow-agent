@@ -16,10 +16,10 @@ from ..models.review import Finding, ReviewRecord
 from ..models.tasks import AdapterCall, BuildTask, Checkpoint
 from ..util import utc_now_iso
 from . import ids
-from .tables import (adapter_calls, assets, build_tasks, export_attempts,
-                     export_snapshots, findings, flow_steps, imported_documents,
-                     knowledge_objects, object_versions, review_records,
-                     vision_understandings)
+from .tables import (adapter_calls, assets, audit_events, build_tasks,
+                     export_attempts, export_snapshots, findings, flow_steps,
+                     imported_documents, knowledge_objects, object_versions,
+                     review_records, vision_understandings)
 
 
 class Store:
@@ -223,6 +223,17 @@ class Store:
                                 payload_sha256=row["payload_sha256"],
                                 simulated=row["simulated"],
                                 source_label=row["source_label"]) if row else None
+
+    def list_documents(self) -> list[ImportedDocument]:
+        """全部已导入文档（导入时间序；同秒按 rowid 稳定，见 understandings 约定）。"""
+        with self.engine.connect() as conn:
+            rows = conn.execute(imported_documents.select().order_by(
+                imported_documents.c.imported_at, text("rowid"))).mappings().all()
+        return [ImportedDocument(doc_id=r["id"], filename=r["filename"],
+                                 format=r["format"], parse_payload=r["parse_payload"],
+                                 payload_sha256=r["payload_sha256"],
+                                 simulated=r["simulated"],
+                                 source_label=r["source_label"]) for r in rows]
 
     # ---- vision understandings / adapter calls（T8 适配器层消费）----
     def insert_understanding(self, u: VisionUnderstanding) -> None:
@@ -498,6 +509,16 @@ class Store:
             evidence=f.evidence, resolution=f.resolution.value,
             created_at=utc_now_iso()))
         return f.finding_id
+
+    def events_for_task(self, task_id: str, action: str | None = None,
+                        limit: int = 20) -> list[dict]:
+        """任务的审计事件（seq 倒序；web 层展示失败原因/操作记录消费）。"""
+        stmt = audit_events.select().where(audit_events.c.task_id == task_id)
+        if action is not None:
+            stmt = stmt.where(audit_events.c.action == action)
+        with self.engine.connect() as conn:
+            rows = conn.execute(stmt.order_by(audit_events.c.seq.desc()).limit(limit)).mappings().all()
+        return [dict(r) for r in rows]
 
     def findings_for_task(self, task_id: str) -> list[Finding]:
         with self.engine.connect() as conn:

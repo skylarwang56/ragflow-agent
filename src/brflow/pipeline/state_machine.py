@@ -88,6 +88,6 @@ def transition_in_conn(conn, task_id: str, token: str, from_status: str,
         raise StateTransitionError(
             f"提交被拒：任务 {task_id} 不再处于 {from_status}，或执行者已失效（被新执行者接管）")
     append_event(conn, actor=actor, action="task_transition",
-                 entity_type="task", entity_id=task_id,
+                 entity_type="task", entity_id=task_id, task_id=task_id,
                  details={"from": from_status, "to": to_status, "note": note,
                           "at": utc_now_iso()})

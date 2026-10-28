@@ -22,7 +22,7 @@ from sqlalchemy.engine import Engine
 
 from ..audit.service import append_event
 from ..auth.service import ensure_visible, require_role
-from ..errors import (BrflowError, ReferenceValidationError,
+from ..errors import (BrflowError, ReferenceValidationError, StateTransitionError,
                       StateTransitionError)
 from ..hashing import canonical_hash, object_content_payload
 from ..models.enums import ObjectType, ReviewState, Role, TaskStatus
@@ -56,7 +56,7 @@ def _require_editable_task(store, task_id: str):
 def _scope_version(scope: dict, obj_id: str) -> int:
     ver = (scope.get("object_versions") or {}).get(obj_id)
     if ver is None:
-        raise BrflowError(
+        raise StateTransitionError(
             f"版本冲突：对象 {obj_id} 不在任务当前结果范围内"
             "（可能已被拆分/合并，或属于其他任务）")
     return ver
@@ -201,7 +201,7 @@ def apply_object_edit(store, engine: Engine, actor, task_id: str, obj_id: str,
     scope = dict(store.get_task(task_id).scope or {})
     current = _scope_version(scope, obj_id)
     if current != base_version:
-        raise BrflowError(
+        raise StateTransitionError(
             f"版本冲突：对象 {obj_id} 当前有效版本为 v{current}，提交基于 "
             f"v{base_version}（可能已在其他操作中更新，请刷新后重试）")
     base = _base_or_fail(store, obj_id, base_version)
@@ -275,7 +275,7 @@ def split_object(store, engine: Engine, actor, task_id: str, obj_id: str,
     scope = dict(store.get_task(task_id).scope or {})
     current = _scope_version(scope, obj_id)
     if current != base_version:
-        raise BrflowError(
+        raise StateTransitionError(
             f"版本冲突：对象 {obj_id} 当前有效版本为 v{current}，提交基于 "
             f"v{base_version}（请刷新后重试）")
     base = _base_or_fail(store, obj_id, base_version)
@@ -349,7 +349,7 @@ def merge_objects(store, engine: Engine, actor, task_id: str,
     for oid, ver in ((a_id, a_ver), (b_id, b_ver)):
         current = _scope_version(scope, oid)
         if current != ver:
-            raise BrflowError(
+            raise StateTransitionError(
                 f"版本冲突：对象 {oid} 当前有效版本为 v{current}，提交基于 "
                 f"v{ver}（请刷新后重试）")
     base_a = _base_or_fail(store, a_id, a_ver)
@@ -431,7 +431,7 @@ def reorder_flow_steps(store, engine: Engine, actor, task_id: str, flow_id: str,
     scope = dict(store.get_task(task_id).scope or {})
     current = _scope_version(scope, flow_id)
     if current != base_version:
-        raise BrflowError(
+        raise StateTransitionError(
             f"版本冲突：流程 {flow_id} 当前有效版本为 v{current}，提交基于 "
             f"v{base_version}（请刷新后重试）")
     base = _base_or_fail(store, flow_id, base_version)

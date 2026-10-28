@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     exports_dir: Path | None = None
     log_dir: Path | None = None
     identities_file: Path | None = None
+    # 浏览器工作台（W4）：受控操作者（无身份下拉框）、回环监听、上传上限
+    web_actor: str = "alice"
+    web_host: str = "127.0.0.1"
+    web_port: int = 8765
+    upload_max_mb: int = 20
 
     @model_validator(mode="after")
     def _resolve(self) -> "Settings":

@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Better Rag flow 工作台</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>Better Rag flow 工作台</h1>
+  <div id="cap-banner" class="cap-banner">能力标注加载中…</div>
+</header>
+
+<nav id="tabs">
+  <button class="tab active" data-tab="tab-upload">① 上传与任务</button>
+  <button class="tab" data-tab="tab-review">② 对照检查</button>
+  <button class="tab" data-tab="tab-export">③ 整理文档下载</button>
+</nav>
+
+<!-- ======================= 区域一：上传与任务 ======================= -->
+<section id="tab-upload" class="panel active">
+  <div class="card">
+    <h2>上传资料（仅虚构/测试资料）</h2>
+    <p class="hint">支持 .docx（真实解析）与演示载荷 .json；<b>PDF/扫描件暂不支持</b>。
+      上传即表示你确认资料为虚构/测试用途，真实业务资料在授权确认前不得入库。</p>
+    <form id="upload-form">
+      <input type="file" id="file-input" accept=".docx,.json" required>
+      <label class="fictional"><input type="checkbox" id="fictional-check" required>
+        我确认所上传资料为<b>虚构/测试资料</b>（必选）</label>
+      <button type="submit" id="upload-btn">上传</button>
+      <span id="upload-msg" class="msg"></span>
+    </form>
+  </div>
+
+  <div class="card demo-block">
+    <h2>演示模式（模拟数据，独立入口）</h2>
+    <p class="hint">一键载入内置演示载荷：<b>解析/视觉/划分为模拟数据（SIMULATED）</b>，
+      仅用于熟悉界面，不冒充真实处理结果。</p>
+    <button id="demo-btn">载入演示任务</button>
+    <span id="demo-msg" class="msg"></span>
+  </div>
+
+  <div class="card">
+    <h2>任务列表</h2>
+    <table id="task-table">
+      <thead><tr><th>任务</th><th>状态</th><th>阶段</th><th>说明</th><th>操作</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ======================= 区域二：对照检查 ======================= -->
+<section id="tab-review" class="panel">
+  <div class="card">
+    <h2>对照检查 <span id="review-task-label" class="hint"></span></h2>
+    <div class="row">
+      <select id="review-task-select"><option value="">选择已完成的任务…</option></select>
+      <span id="findings-bar" class="findings-bar"></span>
+    </div>
+    <p class="hint">左侧为来源文档（按原文顺序），右侧为生成的知识对象卡片。
+      点击卡片可定位来源；编辑保存后立即成为该任务当前有效结果（状态：待审核，
+      不产生批准记录）。重复候选/图文冲突等提示不阻断下载。</p>
+  </div>
+  <div id="review-body" class="review-body">
+    <div id="source-pane" class="pane"><h3>来源文档</h3><div id="source-list"></div></div>
+    <div id="object-pane" class="pane"><h3>知识对象</h3><div id="object-list"></div></div>
+  </div>
+</section>
+<div id="lightbox" class="lightbox hidden"><img id="lightbox-img" alt="图片放大查看"></div>
+
+<!-- ======================= 区域三：整理文档下载 ======================= -->
+<section id="tab-export" class="panel">
+  <div class="card">
+    <h2>下载整理文档</h2>
+    <p class="hint">按任务当前有效结果生成独立 DOCX 文档（含流程章节、步骤顺序、
+      表格还原、嵌入图片与图注、来源简注）。<b>下载不需要任何批准</b>，也不产生批准记录；
+      每次导出为独立文件，不覆盖历史。</p>
+    <div class="row">
+      <select id="export-task-select"><option value="">选择任务…</option></select>
+      <button id="export-btn" class="primary">下载整理文档</button>
+      <span id="export-msg" class="msg"></span>
+    </div>
+  </div>
+  <div class="card">
+    <h2>导出历史</h2>
+    <table id="export-table">
+      <thead><tr><th>时间</th><th>文件</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</section>
+
+<footer id="footer-note">本工作台仅监听本机回环地址；操作者由服务端配置，页面不携带身份。</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

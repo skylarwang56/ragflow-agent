@@ -1,0 +1,46 @@
+{
+  "simulated": true,
+  "document": {"filename": "受试者数据管理系统操作手册（虚构）.docx", "format": "docx", "label": "general"},
+  "sections": [
+    {"id": "sec_login", "text": "登录系统（虚构演示文本）", "context": "受试者数据查询流程（虚构）"},
+    {"id": "sec_query", "text": "输入查询条件（虚构演示文本）", "context": "受试者数据查询流程（虚构）"},
+    {"id": "sec_results", "text": "查看结果列表（虚构演示文本）", "context": "受试者数据查询流程（虚构）"},
+    {"id": "sec_export", "text": "选择导出格式（虚构演示文本）", "context": "数据导出流程（虚构）"}
+  ],
+  "images": [
+    {"asset_ref": "s1_login.svg", "ocr_text": "登录系统", "section_id": "sec_login",
+     "vision_description": "登录页面截图（虚构演示）", "access_labels": ["general"]},
+    {"asset_ref": "s2_query.svg", "ocr_text": "输入查询条件", "section_id": "sec_query",
+     "vision_description": "查询条件输入页面截图（虚构演示）", "access_labels": ["general"]},
+    {"asset_ref": "s4_export.svg", "ocr_text": "选择导出格式", "section_id": "sec_export",
+     "vision_description": "导出格式选择页面截图（虚构演示）", "access_labels": ["general"]}
+  ],
+  "proposed_objects": [
+    {"otype": "step", "key": "S1", "title": "登录系统（虚构）", "body": "打开系统登录页，输入账号密码登录（虚构演示步骤）。",
+     "image_refs": ["s1_login.svg"], "applicability": {}, "access_labels": ["general"],
+     "source": {"locator": {"section": "sec_login"}}},
+    {"otype": "step", "key": "S2", "title": "输入查询条件（虚构）", "body": "在查询页面输入查询条件并发起查询（虚构演示步骤）。",
+     "image_refs": ["s2_query.svg"], "applicability": {}, "access_labels": ["general"],
+     "source": {"locator": {"section": "sec_query"}}},
+    {"otype": "step", "key": "S3", "title": "查看结果列表（虚构）", "body": "在结果列表页查看查询返回的记录（虚构演示步骤）。",
+     "image_refs": [], "applicability": {}, "access_labels": ["general"],
+     "source": {"locator": {"section": "sec_results"}}},
+    {"otype": "step", "key": "S4", "title": "选择导出格式（虚构）", "body": "在导出页面选择导出格式并发起导出（虚构演示步骤）。",
+     "image_refs": ["s4_export.svg"], "applicability": {}, "access_labels": ["general"],
+     "source": {"locator": {"section": "sec_export"}}},
+    {"otype": "process", "key": "P1", "title": "受试者数据查询流程（虚构）",
+     "body": "查询受试者数据的完整流程（虚构演示）。", "access_labels": ["general"],
+     "relations": [
+       {"step_key": "S1", "position": 1, "conditions": {}},
+       {"step_key": "S2", "position": 2, "conditions": {}},
+       {"step_key": "S3", "position": 3, "conditions": {}}
+     ]},
+    {"otype": "process", "key": "P2", "title": "数据导出流程（虚构）", "body": "导出查询结果（虚构演示）。",
+     "access_labels": ["general"],
+     "relations": [
+       {"step_key": "S2", "position": 1, "conditions": {}},
+       {"step_key": "S4", "position": 2, "conditions": {}},
+       {"step_key": "S2", "position": 3, "conditions": {"note": "导出前复核查询条件（虚构）"}}
+     ]}
+  ]
+}
