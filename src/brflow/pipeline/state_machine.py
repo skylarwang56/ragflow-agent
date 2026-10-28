@@ -52,25 +52,20 @@ def acquire(store: Store, task_id: str, from_statuses: set[str],
 
 def transition(store: Store, engine, task_id: str, token: str,
                from_status: str, to_status: str, actor: str, note: str = "") -> BuildTask:
-    """校验转换 → run_token 条件写推进状态 → 追加审计事件。
+    """校验转换 → 单事务内完成 run_token 条件写推进状态 + 追加审计事件。
 
-    注意：状态提交与审计事件分属两个事务（P0 已知崩溃窗口，见交付说明 §1.6(b)）；
-    同事务版本见 transition_in_conn（供修订/导出等需要在业务事务内推进的调用方）。
-    失败（含旧执行者）抛 StateTransitionError，不产生任何写入。
+    P1 PR-8（交付说明 §1.6(b) 收敛，评估记录 docs/1.1.0.0/评估-transition与
+    审计同事务化.md）：状态提交与审计事件**同事务**——审计写入失败则状态推进
+    一并回滚，消除"状态已变更而审计缺失"窗口与"状态已提交却报错"的语义倒置。
+    实现为在自己的事务上委托 transition_in_conn（与修订/导出的同事务纪律同一代码路径）。
+    条件写未命中（含旧执行者）抛 StateTransitionError，事务回滚不产生任何写入。
 
-    commit_as_executor 只 patch {"status": ...}（不含 checkpoint，无完整性问题）。
-    返回提交后的最新任务快照。提交被拒（含旧执行者）→ StateTransitionError。
+    commit_as_executor 保留给 runner 的检查点/指纹 patch（无状态语义的单字段条件写）。
+    返回提交后的最新任务快照。
     """
     assert_can_transition(from_status, to_status)
-    ok = store.commit_as_executor(task_id, token, from_status, {"status": to_status})
-    if not ok:
-        raise StateTransitionError(
-            f"提交被拒：任务 {task_id} 不再处于 {from_status}，或执行者已失效（被新执行者接管）")
     with engine.begin() as conn:
-        append_event(conn, actor=actor, action="task_transition",
-                     entity_type="task", entity_id=task_id,
-                     details={"from": from_status, "to": to_status, "note": note,
-                              "at": utc_now_iso()})
+        transition_in_conn(conn, task_id, token, from_status, to_status, actor, note)
     return store.get_task(task_id)
 
 
