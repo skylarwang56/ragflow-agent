@@ -21,7 +21,18 @@ from ..storage import ids
 
 
 def _asset_source(payload_path: Path, ref: str) -> Path:
+    """按载荷相对引用定位资产文件；引用规范化后必须仍在载荷根目录内（越界拒绝）。
+
+    P1 路径边界（交付说明 §1.5 卫生项）：绝对路径、`..` 上跳、盘符相对引用
+    一律 ArtifactError——即使目标文件真实存在也不读取。register_document 先读
+    后写，读侧拒绝即传递性封死资产落盘的路径逃逸。
+    """
+    root = payload_path.parent.resolve()
+    if Path(ref).is_absolute():
+        raise ArtifactError(f"资产引用越界（拒绝绝对路径）：{ref}")
     for candidate in (payload_path.parent / "assets" / ref, payload_path.parent / ref):
+        if not candidate.resolve().is_relative_to(root):
+            raise ArtifactError(f"资产引用越界（拒绝相对路径上跳）：{ref}")
         if candidate.is_file():
             return candidate
     raise ArtifactError(
