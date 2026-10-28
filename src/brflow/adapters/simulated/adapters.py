@@ -9,8 +9,10 @@ class SimulatedParser:
     name, version, simulated = "sim-parser", "0.1.0", True
 
     def parse(self, document) -> dict:
+        # P1 决策 D2：载荷溯源（simulated 标记）按文档登记值透传，不再强制注入
+        # True——真实 DOCX 导入登记 simulated=False，管线不得把真实资料标成模拟。
         payload = dict(document.parse_payload)
-        payload["simulated"] = True
+        payload["simulated"] = bool(getattr(document, "simulated", True))
         return payload
 
 

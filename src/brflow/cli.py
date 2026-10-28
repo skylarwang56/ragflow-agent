@@ -65,8 +65,11 @@ def _build_parser() -> argparse.ArgumentParser:
     dbs = sp.add_subparsers(dest="dbcmd", required=True)
     dbs.add_parser("upgrade", help="显式执行待定 schema 迁移（普通命令不自动升级）")
 
-    sp = sub.add_parser("import-docs", help="注册解析载荷（一 JSON 一文档，资产复制入 assets_dir）")
-    sp.add_argument("json", type=Path, nargs="+")
+    sp = sub.add_parser("import-docs", help="注册资料（.json 演示载荷 / .docx 真实解析，资产复制入 assets_dir）")
+    sp.add_argument("json", type=Path, nargs="+",
+                    help="资料文件：.json 演示载荷（一 JSON 一文档）或 .docx 真实文件")
+    sp.add_argument("--fictional", action="store_true",
+                    help="虚构声明：导入 .docx 等真实文件时必须显式声明（系统只接收虚构/测试资料）")
     sp.add_argument("--as-user", required=True)
 
     sp = sub.add_parser("task")
@@ -300,7 +303,7 @@ def _cmd_migrate_db(args, settings) -> int:
 
 def _cmd_import_docs(args, settings, store, actor) -> int:
     for path in args.json:
-        doc_id = register_document(store, settings, path)
+        doc_id = register_document(store, settings, path, fictional=args.fictional)
         print(f"doc_id={doc_id}")
     return 0
 
