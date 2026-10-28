@@ -24,8 +24,6 @@
   随后按新 scope 重算；幂等（scope 已是同/新版本不重复替换/记事件）；历史版本
   与 flow_steps 关系锁定不回改（导出闭包校验属 P1，见交付说明 §1.5）；
 """
-import re
-
 from ..audit.service import append_event
 from ..auth.service import ensure_visible, require_role
 from ..errors import (BrflowError, PermissionDeniedError, StateTransitionError,
@@ -33,6 +31,7 @@ from ..errors import (BrflowError, PermissionDeniedError, StateTransitionError,
 from ..models.enums import (Decision, FindingResolution, FindingSeverity,
                             ReviewState, Role, TaskStatus)
 from ..models.review import ReviewRecord
+from .findings_acl import ensure_participants_visible
 from ..storage import ids
 from ..util import utc_now_iso
 
@@ -40,9 +39,6 @@ from ..util import utc_now_iso
 # open 表示未消解（无操作不落）。
 _RESOLVABLE = (FindingResolution.KEEP_BOTH, FindingResolution.REJECT_DRAFT,
                FindingResolution.ESCALATE)
-
-# draft 配对主体 subject_id 形如 draft[i]~draft[j]（checks 阶段全量草稿列表下标）
-_DRAFT_PAIR_RE = re.compile(r"^draft\[(\d+)\]~draft\[(\d+)\]$")
 
 
 def _require_reviewer(actor) -> None:
@@ -226,80 +222,16 @@ def reject(store, engine, actor, obj_id: str, version: int, reason: str) -> Revi
     return record
 
 
-def _ensure_draft_pair_visible(store, actor, finding) -> None:
-    """draft 配对主体的可见性（F1 修复，默认拒绝）：subject_id 形如
-    ``draft[i]~draft[j]``，i/j 是 checks 阶段全量草稿列表的下标；草稿条目
-    （含 access_labels）持久化在任务 stage_results["text:drafts"]["drafts"]。
-    消解阻断 finding 是任务批准的闸门，属写权限——两个被比较草稿的标签都必须
-    对操作者可见；任一步不可解析（任务/stage_results 缺失、无草稿、索引越界、
-    标签缺失）→ PermissionDeniedError。断链长期方案（finding 生成时持久化
-    配对资源映射）记交付说明 P1，P0 用 stage_results 现有数据。
-    """
-    match = _DRAFT_PAIR_RE.match(finding.subject_id or "")
-    if match is None:
-        raise PermissionDeniedError(
-            f"发现主体不可解析，默认拒绝消解：{finding.subject_type}:{finding.subject_id}")
-    task = store.get_task(finding.task_id) if finding.task_id else None
-    entries = None
-    # 畸形持久化数据（stage_results/text:drafts 非 dict）不逃逸 AttributeError，
-    # 统一按"主体不可解析"默认拒绝（复审建议项）
-    if task is not None and isinstance(task.stage_results, dict):
-        text_stage = task.stage_results.get("text:drafts")
-        if isinstance(text_stage, dict):
-            entries = text_stage.get("drafts")
-
-    def _labels_at(idx: int, ref: str) -> list[str]:
-        try:
-            draft = entries[idx].get("draft")  # type: ignore[index]
-            labels = draft.get("access_labels")
-        except (TypeError, IndexError, AttributeError, KeyError) as exc:
-            raise PermissionDeniedError(
-                f"发现主体草稿不可解析，默认拒绝消解：{ref}"
-                f"（任务 {finding.task_id} 的 text 阶段草稿缺失或索引越界）") from exc
-        if not isinstance(labels, list):
-            raise PermissionDeniedError(
-                f"发现主体草稿缺少资源标签，默认拒绝消解：{ref}")
-        return labels
-
-    ensure_visible(actor, _labels_at(int(match.group(1)), f"draft[{match.group(1)}]"),
-                   f"发现配对草稿 draft[{match.group(1)}]")
-    ensure_visible(actor, _labels_at(int(match.group(2)), f"draft[{match.group(2)}]"),
-                   f"发现配对草稿 draft[{match.group(2)}]")
-
-
 def _ensure_finding_subject_visible(store, actor, finding) -> None:
     """finding 主体资源可见性（R5/F1 修复，默认拒绝）：主体解析到已登记资源且
     资源标签对操作者不可见时，拒绝消解——不更新任何状态。
 
-    - asset → 资产 access_labels；object/flow → 对象版本 access_labels
-      （finding 未带版本时取最新版本）；主体资源不存在 → 指名拒绝；
-    - draft 配对 → 配对双方草稿的 access_labels（F1 修复：经 stage_results
-      解析，默认拒绝不可解析主体；消解阻断 finding 属写权限，无放行分支）；
-    - 其余未知主体类型的可见性无法核实 → 默认拒绝。
+    实现已收敛到 ``review.findings_acl``（P1 PR-2）：draft 配对的资源映射在
+    finding 生成时持久化（subject_labels），历史行（映射为 NULL）回退
+    stage_results 现场解析；asset/object/flow 按资源行标签判定；任一被引用
+    资源不可解析或不可见 → PermissionDeniedError，无放行分支。
     """
-    if finding.subject_type == "draft":
-        _ensure_draft_pair_visible(store, actor, finding)
-        return
-    if finding.subject_type == "asset":
-        asset = store.get_asset(finding.subject_id)
-        if asset is None:
-            raise PermissionDeniedError(
-                f"发现主体资产不存在，默认拒绝消解：{finding.subject_id}")
-        ensure_visible(actor, asset.access_labels, f"发现主体资产 {finding.subject_id}")
-        return
-    if finding.subject_type in ("object", "flow"):
-        obj = (store.get_object(finding.subject_id, finding.subject_version)
-               if finding.subject_version is not None
-               else store.latest_versions([finding.subject_id]).get(finding.subject_id))
-        if obj is None:
-            raise PermissionDeniedError(
-                f"发现主体对象不存在，默认拒绝消解：{finding.subject_id}")
-        ensure_visible(actor, obj.access_labels,
-                       f"发现主体对象 {finding.subject_id} v{obj.version}")
-        return
-    raise PermissionDeniedError(
-        f"发现主体类型未知，可见性无法核实，默认拒绝消解："
-        f"{finding.subject_type}:{finding.subject_id}")
+    ensure_participants_visible(store, actor, finding)
 
 
 def resolve(store, engine, actor, finding_id: str, resolution: FindingResolution,

@@ -115,6 +115,7 @@ findings = Table(
     Column("subject_type", String, nullable=False),
     Column("subject_id", String, nullable=False),
     Column("subject_version", Integer, nullable=True),
+    Column("subject_labels", JSON, nullable=True),
     Column("evidence", JSON, nullable=False, default=dict),
     Column("resolution", String, nullable=False, default="open"),
     Column("created_at", String, nullable=False),

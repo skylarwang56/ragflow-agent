@@ -44,6 +44,7 @@ def run_checks(task_id, parsed: dict,
                         finding_id=ids.new_finding_id(), task_id=task_id,
                         kind=FindingKind.VERSION_CONFLICT, severity=FindingSeverity.BLOCKING,
                         subject_type="draft", subject_id=f"draft[{i}]~draft[{j}]",
+                        subject_labels=[_draft_labels(a), _draft_labels(b)],
                         evidence={"draft_a": a.get("title"), "draft_b": b.get("title"),
                                   "applicability_a": a.get("applicability"),
                                   "applicability_b": b.get("applicability"),
@@ -53,11 +54,19 @@ def run_checks(task_id, parsed: dict,
                     finding_id=ids.new_finding_id(), task_id=task_id,
                     kind=FindingKind.DUPLICATE_CANDIDATE, severity=FindingSeverity.INFO,
                     subject_type="draft", subject_id=f"draft[{i}]~draft[{j}]",
+                    subject_labels=[_draft_labels(a), _draft_labels(b)],
                     evidence={"draft_a": a.get("title"), "draft_b": b.get("title"),
                               "applicability_a": a.get("applicability"),
                               "applicability_b": b.get("applicability"),
                               "rule": "相似候选，仅提示，不自动合并"}))
     return findings, needs_context
+
+
+def _draft_labels(draft: dict) -> list:
+    """草稿资源标签（配对映射持久化用）；缺失/畸形记空列表——空标签在
+    可见性判定中等价"不可见"（默认拒绝），与 stage_results 回退语义一致。"""
+    labels = draft.get("access_labels") if isinstance(draft, dict) else None
+    return list(labels) if isinstance(labels, list) else []
 
 
 def check_flow_completeness(flow_id, flow_version, locked_versions: dict,

@@ -492,6 +492,7 @@ class Store:
             id=f.finding_id, task_id=f.task_id, kind=f.kind.value,
             severity=f.severity.value, subject_type=f.subject_type,
             subject_id=f.subject_id, subject_version=f.subject_version,
+            subject_labels=f.subject_labels,
             evidence=f.evidence, resolution=f.resolution.value,
             created_at=utc_now_iso()))
         return f.finding_id
@@ -514,6 +515,7 @@ class Store:
         return Finding(finding_id=row["id"], task_id=row["task_id"], kind=row["kind"],
                        severity=row["severity"], subject_type=row["subject_type"],
                        subject_id=row["subject_id"], subject_version=row["subject_version"],
+                       subject_labels=row["subject_labels"],
                        evidence=row["evidence"], resolution=row["resolution"])
 
     def resolve_finding(self, finding_id: str, resolution, actor: str, at: str) -> None:
