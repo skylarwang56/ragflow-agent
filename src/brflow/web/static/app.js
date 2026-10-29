@@ -14,7 +14,13 @@ async function api(method, url, body, isForm) {
   const resp = await fetch(url, opts);
   let data = {};
   try { data = await resp.json(); } catch (e) { /* 非 JSON（文件下载等） */ }
-  if (!resp.ok) { throw new Error(data.detail || ("请求失败：" + resp.status)); }
+  if (!resp.ok) {
+    const detail = data.detail;
+    const msg = typeof detail === "string" ? detail
+      : (detail !== undefined && detail !== null) ? JSON.stringify(detail)
+      : ("请求失败：" + resp.status);
+    throw new Error(msg);
+  }
   return data;
 }
 
@@ -57,7 +63,8 @@ $("#upload-form").addEventListener("submit", async (ev) => {
   form.append("fictional", "true");
   try {
     const doc = await api("POST", "/api/uploads", form, true);
-    setMsg("#upload-msg", `已上传：${doc.filename}（${doc.simulated ? "模拟载荷" : "真实解析"}）`, true);
+    const t = await api("POST", "/api/tasks", { doc_ids: [doc.doc_id] });
+    setMsg("#upload-msg", `已上传：${doc.filename}（${doc.simulated ? "模拟载荷" : "真实解析"}），任务 ${t.task_id} 已创建，请点"运行"`, true);
     $("#file-input").value = "";
     await loadTasks();
   } catch (e) { setMsg("#upload-msg", e.message, false); }
@@ -138,6 +145,8 @@ window.openExport = function (taskId) {
 async function refreshReviewSelect() {
   const sel = $("#review-task-select");
   sel.innerHTML = '<option value="">选择已完成的任务…</option>';
+  // 先取最新任务列表再渲染，避免与页面初始加载竞态导致选项为空
+  try { await loadTasks(); } catch (e) { /* 拉取失败时保留现有选项 */ }
   for (const t of state.tasks.filter((t) => t.scope_done !== false)) {
     if (!["pending_review", "approved", "processing"].includes(t.status)) continue;
     const opt = document.createElement("option");
@@ -246,10 +255,21 @@ window.locateSource = function (objId) {
   const obj = r.objects.find((o) => o.object_id === objId);
   if (!obj) return;
   const ref = (obj.source_refs || [])[0];
-  const target = document.querySelector(
-    `#source-list [data-section="${(ref && ref.locator && ref.locator.section_id) || ""}"]`)
-    || document.querySelector(`#source-list [data-doc="${(ref && ref.document_id) || ""}"]`);
-  if (!target) return alert("来源定位缺失（该对象无来源定位信息）");
+  const docId = ref && ref.document_id;
+  const loc = (ref && ref.locator) || {};
+  // 定位纪律：DOM 查询用 [data-doc][data-section] 复合选择器限定到该文档容器，
+  // **只在该文档内**解析章节；章节标题在跨文档/同文档都可能重名，不作为身份
+  // 依据——仅当按标题在该文档内唯一命中时才采用；无唯一位置时不高亮，如实提示。
+  let sectionId = loc.section_id || "";
+  if (!sectionId && Array.isArray(loc.heading_path) && loc.heading_path.length) {
+    const doc = (r.documents || []).find((d) => d.doc_id === docId);
+    const wanted = loc.heading_path[loc.heading_path.length - 1];
+    const hits = doc ? (doc.sections || []).filter((s) => s.heading === wanted) : [];
+    if (hits.length === 1) sectionId = hits[0].id;
+  }
+  const target = (docId && sectionId && document.querySelector(
+    `#source-list [data-doc="${docId}"] [data-section="${sectionId}"]`)) || null;
+  if (!target) return alert("来源定位不足：无法唯一确定来源章节（已避免高亮其他文档/章节）");
   target.scrollIntoView({ behavior: "smooth", block: "center" });
   target.classList.add("flash");
   setTimeout(() => target.classList.remove("flash"), 1600);
@@ -268,7 +288,9 @@ window.editCard = function (objId) {
 
 async function applyEdit(objId, baseVersion, payload) {
   try {
-    await api("PATCH", `/api/tasks/${state.currentTask}/objects/${objId}`, payload);
+    // base_version 为服务端 CAS 乐观锁必需字段（缺省会被 422 拒绝）
+    await api("PATCH", `/api/tasks/${state.currentTask}/objects/${objId}`,
+              Object.assign({ base_version: baseVersion }, payload));
     await loadResult(state.currentTask);
     await loadTasks();
   } catch (e) { alert(e.message); }
@@ -321,6 +343,8 @@ window.moveStep = function (flowId, flowVersion, idx, dir) {
 async function refreshExportSelect() {
   const sel = $("#export-task-select");
   sel.innerHTML = '<option value="">选择任务…</option>';
+  // 同 refreshReviewSelect：先取最新任务列表再渲染，避免竞态
+  try { await loadTasks(); } catch (e) { /* 拉取失败时保留现有选项 */ }
   for (const t of state.tasks) {
     if (!["pending_review", "approved", "exported"].includes(t.status)) continue;
     const opt = document.createElement("option");

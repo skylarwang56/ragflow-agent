@@ -21,6 +21,10 @@ RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" .
 # 数据根目录：SQLite 库/资产/导出/日志/身份配置统一落 /data，运行时挂卷持久化；
 # 镜像内不打入业务数据、身份配置或密钥（AGENTS.md §10）
 ENV BRFLOW_DATA_ROOT=/data
+# 容器内必须监听全部接口（默认 127.0.0.1 会导致发布端口经 DNAT 无法到达）；
+# 仅本机回环的对外约束由发布方端口映射保证（如 127.0.0.1:8765:8765），
+# 非回环 Host 名仍被应用层 LoopbackGuard 拒绝（403）。
+ENV BRFLOW_WEB_HOST=0.0.0.0
 RUN mkdir -p /data && useradd --create-home --uid 1000 brflow && chown -R brflow:brflow /data /app
 USER brflow
 

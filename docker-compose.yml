@@ -22,3 +22,4 @@ services:
 
 volumes:
   brflow-data:
+    name: brflow-data   # 固定卷名：不带 compose 项目前缀，备份/恢复命令可直接引用
