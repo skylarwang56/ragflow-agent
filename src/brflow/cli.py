@@ -5,7 +5,9 @@
   open_store → actor）与中文结果打印，不做业务判断；
 - 错误统一 ``except BrflowError`` → stderr 中文 + 退出码 1；不裸 traceback；
 - 所有受控命令 ``--as-user`` 必填，未知身份默认拒绝（UnknownIdentityError → 1）；
-- ``publish`` 为 P2+ 预留：明确提示不接入发布通道，退出码 2；
+- ``publish`` 已接通发布薄入口（2026-10-30，plan/apply/resume/check，实现委托
+  ``integration/publish_entry.py``）；真实网络写入需 ``--grant`` 并复述 batch_id，
+  凭据仅经 ``--key-file``/环境变量；
 - 角色（spec §11.1，T18 对齐收口，方案从简：viewer 可读 / admin 可审）：
   import-docs 与 task create/run/resume 需 admin；task/review 的 list|show 为
   只读 → viewer 即可；audit verify 属审计 → admin；export 已有各自门禁；
@@ -69,7 +71,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.add_argument("json", type=Path, nargs="+",
                     help="资料文件：.json 演示载荷（一 JSON 一文档）或 .docx 真实文件")
     sp.add_argument("--fictional", action="store_true",
-                    help="虚构声明：导入 .docx 等真实文件时必须显式声明（系统只接收虚构/测试资料）")
+                    help="声明所导入 DOCX 的内容为虚构/测试资料；原始业务资料请使用 --authorized-real")
+    sp.add_argument("--authorized-real", action="store_true",
+                    help="已获准的真实 DOCX，仅供本机测试（需 BRFLOW_ALLOW_REAL_LOCAL_TEST=true）")
     sp.add_argument("--as-user", required=True)
 
     sp = sub.add_parser("task")
@@ -182,19 +186,58 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--as-user", required=True)
 
     sub.add_parser("doctor", help="环境诊断：完整性/迁移版本/审计链/身份配置（逐项输出+总体结论）")
+    sp = sub.add_parser("model-probe", help="仅发送固定虚构文字与生成图片，诊断 Qwen 接口")
+    sp.add_argument("--output", type=Path, default=None, help="保存已去除密钥的虚构探针结果")
 
-    sub.add_parser("publish", help="P2+ 预留（P0 不实现发布能力）")
+    sp = sub.add_parser("publish", help="发布薄入口（真实环境操作按执行单由 M 受控执行）")
+    pubsub = sp.add_subparsers(dest="publish_cmd", required=True)
+
+    pp = pubsub.add_parser("plan", help="编译任务 scope → 生成并展示发布计划（不写网络）")
+    pp.add_argument("--task", required=True)
+    pp.add_argument("--as-user", required=True)
+    pp.add_argument("--base-url", required=True)
+    pp.add_argument("--dataset", required=True)
+    pp.add_argument("--batches-dir", type=Path, default=None)
+
+    pp = pubsub.add_parser("apply", help="执行已保存计划：需 --grant 且复述 batch_id 确认")
+    pp.add_argument("--task", required=True)
+    pp.add_argument("--batch-id", required=True)
+    pp.add_argument("--as-user", required=True)
+    pp.add_argument("--key-file", type=Path, default=None)
+    pp.add_argument("--batches-dir", type=Path, default=None)
+    pp.add_argument("--grant", action="store_true", help="声明已审阅该批次计划并批准")
+    pp.add_argument("--grant-note", default="")
+    pp.add_argument("--yes", action="store_true", help="跳过交互复述（仅自动化测试）")
+
+    pp = pubsub.add_parser("resume", help="恢复批次（先对账再续跑）")
+    pp.add_argument("--batch-id", required=True)
+    pp.add_argument("--as-user", required=True)
+    pp.add_argument("--key-file", type=Path, default=None)
+    pp.add_argument("--batches-dir", type=Path, default=None)
+
+    pp = pubsub.add_parser("check", help="查看批次记账核对（单文档批次可经 --key-file 启用远端核对）")
+    pp.add_argument("--batch-id", required=True)
+    pp.add_argument("--batches-dir", type=Path, default=None)
+    pp.add_argument("--key-file", type=Path, default=None,
+                    help="可选：远端核对凭据（或环境变量 BRFLOW_RAGFLOW_API_KEY）。"
+                         "不提供时仅本地记账核对，远端一致性如实未确认。")
     return p
 
 
 # ---------------------------------------------------------------- 分发
 
 def _dispatch(args) -> int:
-    if args.cmd == "publish":
-        print("publish 为 P2+ 预留命令：P0 不接入发布通道（发布能力属 P2+）。"
-              "当前导出物为离线对象包，发布需另行批准。")
-        return 2
     settings = load_settings()
+    if args.cmd == "publish":
+        from .integration.publish_entry import (
+            cmd_publish_apply, cmd_publish_check, cmd_publish_plan, cmd_publish_resume)
+        store, registry = open_store(settings)
+        handlers = {"plan": cmd_publish_plan, "apply": cmd_publish_apply,
+                    "resume": cmd_publish_resume, "check": cmd_publish_check}
+        return handlers[args.publish_cmd](store, settings, registry, args)
+    if args.cmd == "model-probe":
+        from .diagnostics.qwen_probe import probe
+        return probe(settings, output=args.output)
     if args.cmd == "init":
         return init_store(settings, identities=args.identities,
                           isolate_corrupted=args.isolate_corrupted)
@@ -303,7 +346,8 @@ def _cmd_migrate_db(args, settings) -> int:
 
 def _cmd_import_docs(args, settings, store, actor) -> int:
     for path in args.json:
-        doc_id = register_document(store, settings, path, fictional=args.fictional)
+        doc_id = register_document(store, settings, path, fictional=args.fictional,
+                                   authorized_real=args.authorized_real)
         print(f"doc_id={doc_id}")
     return 0
 

@@ -13,3 +13,9 @@ build/
 # IDE / 临时文件
 .idea/
 ~$*
+
+# 本地不入库（AGENTS §6/§10/§11）：pytest 自定基目录、评审证据、受控身份配置
+.pytest-c/
+.pytest-m/
+.review-work/
+config/identities.json

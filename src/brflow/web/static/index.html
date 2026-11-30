@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Better Rag flow 工作台</title>
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/style.css?v=20261111a">
 </head>
 <body>
 <header>
@@ -14,58 +14,71 @@
 
 <nav id="tabs">
   <button class="tab active" data-tab="tab-upload">① 上传与任务</button>
-  <button class="tab" data-tab="tab-review">② 对照检查</button>
+  <button class="tab" data-tab="tab-results">② 整理结果</button>
   <button class="tab" data-tab="tab-export">③ 整理文档下载</button>
 </nav>
 
 <!-- ======================= 区域一：上传与任务 ======================= -->
 <section id="tab-upload" class="panel active">
   <div class="card">
-    <h2>上传资料（仅虚构/测试资料）</h2>
+    <h2>上传虚构/测试资料</h2>
     <p class="hint">支持 .docx（真实解析）与演示载荷 .json；<b>PDF/扫描件暂不支持</b>。
-      上传即表示你确认资料为虚构/测试用途，真实业务资料在授权确认前不得入库。</p>
+      本系统仅接收虚构/测试资料。</p>
+    <p id="storage-note" class="hint"></p>
     <form id="upload-form">
       <input type="file" id="file-input" accept=".docx,.json" required>
-      <label class="fictional"><input type="checkbox" id="fictional-check" required>
-        我确认所上传资料为<b>虚构/测试资料</b>（必选）</label>
-      <button type="submit" id="upload-btn">上传</button>
+      <button type="submit" id="upload-btn" disabled>上传虚构/测试资料</button>
       <span id="upload-msg" class="msg"></span>
+      <p id="upload-mode-note" class="hint mode-note">处理模式加载中…</p>
+      <p class="hint">点击上传即声明：所传资料为虚构/测试资料。</p>
     </form>
   </div>
 
   <div class="card demo-block">
     <h2>演示模式（模拟数据，独立入口）</h2>
     <p class="hint">一键载入内置演示载荷：<b>解析/视觉/划分为模拟数据（SIMULATED）</b>，
-      仅用于熟悉界面，不冒充真实处理结果。</p>
+      仅用于熟悉界面。此按钮不会处理你上传的文件，也不会调用 Qwen。</p>
     <button id="demo-btn">载入演示任务</button>
     <span id="demo-msg" class="msg"></span>
+  </div>
+
+  <div class="card" id="real-card" hidden>
+    <h2>已获准真实资料（仅本机测试）</h2>
+    <p class="hint">独立入口：仅接收 .docx，处理走本地解析与模拟视觉，不调用外部模型。
+      不得用虚构声明冒充真实资料。</p>
+    <form id="real-form">
+      <input type="file" id="real-file-input" accept=".docx" required>
+      <label class="declaration"><input type="checkbox" id="real-declaration-check" required>
+        我确认这些真实资料已获准用于本机测试；本次仅使用本地处理，不调用外部模型（必选）</label>
+      <button type="submit" id="real-upload-btn" disabled>上传真实资料（本机测试）</button>
+      <span id="real-upload-msg" class="msg"></span>
+    </form>
   </div>
 
   <div class="card">
     <h2>任务列表</h2>
     <table id="task-table">
-      <thead><tr><th>任务</th><th>状态</th><th>阶段</th><th>说明</th><th>操作</th></tr></thead>
+      <thead><tr><th>来源文件与任务</th><th>状态</th><th>阶段</th><th>说明</th><th>操作</th></tr></thead>
       <tbody></tbody>
     </table>
   </div>
 </section>
 
-<!-- ======================= 区域二：对照检查 ======================= -->
-<section id="tab-review" class="panel">
+<!-- ======================= 区域二：整理结果 ======================= -->
+<section id="tab-results" class="panel">
   <div class="card">
-    <h2>对照检查 <span id="review-task-label" class="hint"></span></h2>
+    <h2>整理结果 <span id="results-task-label" class="hint"></span></h2>
     <div class="row">
-      <select id="review-task-select"><option value="">选择已完成的任务…</option></select>
-      <span id="findings-bar" class="findings-bar"></span>
+      <select id="results-task-select"><option value="">选择已完成的任务…</option></select>
+      <span id="save-state-bar" class="save-state-bar clean">所有修改已保存</span>
     </div>
-    <p class="hint">左侧为来源文档（按原文顺序），右侧为生成的知识对象卡片。
-      点击卡片可定位来源；编辑保存后立即成为该任务当前有效结果（状态：待审核，
-      不产生批准记录）。重复候选/图文冲突等提示不阻断下载。</p>
+    <p class="hint">每个对象即为图文编辑框：标题、正文直接编辑，图片可拖入正文段落之间
+      （拖到已有图上为换图，选中图片按 Delete 删除，拖动时显示落点），保存后立即成为该任务
+      当前有效结果（对象版本标记 pending_review，不产生批准记录）。红标为首轮疑点提示，
+      不阻断保存与下载；来源位置按需展开。</p>
+    <p id="results-download-note" class="hint download-note"></p>
   </div>
-  <div id="review-body" class="review-body">
-    <div id="source-pane" class="pane"><h3>来源文档</h3><div id="source-list"></div></div>
-    <div id="object-pane" class="pane"><h3>知识对象</h3><div id="object-list"></div></div>
-  </div>
+  <div id="objects-list"></div>
 </section>
 <div id="lightbox" class="lightbox hidden"><img id="lightbox-img" alt="图片放大查看"></div>
 
@@ -73,14 +86,20 @@
 <section id="tab-export" class="panel">
   <div class="card">
     <h2>下载整理文档</h2>
-    <p class="hint">按任务当前有效结果生成独立 DOCX 文档（含流程章节、步骤顺序、
+    <p class="hint">按任务当前<b>已保存</b>结果生成独立 DOCX 文档（含流程章节、步骤顺序、
       表格还原、嵌入图片与图注、来源简注）。<b>下载不需要任何批准</b>，也不产生批准记录；
       每次导出为独立文件，不覆盖历史。</p>
+    <p id="export-unsaved-note" class="download-note" hidden></p>
     <div class="row">
       <select id="export-task-select"><option value="">选择任务…</option></select>
       <button id="export-btn" class="primary">下载整理文档</button>
+      <button id="md-btn">下载统一知识 MD</button>
       <span id="export-msg" class="msg"></span>
     </div>
+    <p id="export-lock-note" class="hint" hidden>有保存请求进行中：下载按钮将在保存结束后可用。</p>
+    <p class="hint">"统一知识 MD"为该任务当前已保存结果的可读 Markdown。与整理文档一样
+      <b>免批准、不产生批准记录</b>：待审核任务同样可下载，下载不推进审核状态；交付物
+      不作为发布输入。</p>
   </div>
   <div class="card">
     <h2>导出历史</h2>
@@ -92,6 +111,6 @@
 </section>
 
 <footer id="footer-note">本工作台仅监听本机回环地址；操作者由服务端配置，页面不携带身份。</footer>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=20261111a"></script>
 </body>
 </html>

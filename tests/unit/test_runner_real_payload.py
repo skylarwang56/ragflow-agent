@@ -77,3 +77,55 @@ def test_cli_import_docx_requires_fictional_flag(env, tmp_path, capsys):
     assert main([*argv_base, "--fictional"]) == 0
     capsys.readouterr()
     assert store.list_assets(), "导入后应有资产登记"
+
+
+def test_authorized_real_task_refuses_custom_adapter_before_processing(env, tmp_path):
+    from brflow.errors import BrflowError
+
+    store, engine, settings, registry = env
+    settings.allow_real_local_test = True
+    source = docxkit.build_manual(tmp_path / "authorized.docx")
+    doc_id = register_document(store, settings, source, authorized_real=True)
+    store.create_task(BuildTask(task_id="t_local_only", status=TaskStatus.NEW,
+                                created_by="alice", document_ids=[doc_id]))
+
+    class ExternalVision:
+        def understand(self, *args):
+            pytest.fail("真实资料不应传入自定义或外部适配器")
+
+    with pytest.raises(BrflowError, match="本机"):
+        run_task(store, engine, "t_local_only", registry.actor("alice"),
+                 adapters={"vision": ExternalVision()})
+    assert store.get_task("t_local_only").status == TaskStatus.NEW
+    assert store.list_adapter_calls("t_local_only") == []
+
+
+def test_multi_document_task_keeps_each_documents_picture(env, tmp_path):
+    from docx import Document
+    from PIL import Image
+
+    store, engine, settings, registry = env
+    docs = []
+    for color in ("red", "blue"):
+        image = tmp_path / f"{color}.png"
+        Image.new("RGB", (20, 20), color).save(image)
+        source = tmp_path / f"{color}.docx"
+        word = Document()
+        word.add_heading(f"Fictional {color}", level=1)
+        word.add_paragraph(f"步骤1：Fictional {color}").add_run().add_picture(str(image))
+        word.save(source)
+        docs.append(register_document(store, settings, source, fictional=True))
+    store.create_task(BuildTask(task_id="t_multi_pics", status=TaskStatus.NEW,
+                                created_by="alice", document_ids=docs))
+    task = run_task(store, engine, "t_multi_pics", registry.actor("alice"))
+    assert task.status == TaskStatus.PENDING_REVIEW
+    expected = {did: store.get_document(did).parse_payload["asset_bindings"]["img_01.png"]
+                for did in docs}
+    seen = set()
+    for oid, version in task.scope["object_versions"].items():
+        obj = store.get_object(oid, version)
+        if obj.image_refs:
+            did = obj.source_refs[0].document_id
+            assert obj.image_refs == [expected[did]]
+            seen.add(did)
+    assert seen == set(docs)

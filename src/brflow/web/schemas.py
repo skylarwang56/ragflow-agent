@@ -20,6 +20,25 @@ class EditRequest(BaseModel):
     reason: str = ""
 
 
+class ImageSlot(BaseModel):
+    """edit-with-images 的配图槽位：asset_id（已有图）或 upload_index（files 顺序，
+    从 0 起）二选一；两者同时给出或均缺失视为不合法（服务端校验并拒绝）。"""
+    asset_id: str | None = None
+    upload_index: int | None = None
+
+
+class EditWithImagesRequest(BaseModel):
+    """POST /api/tasks/{task_id}/objects/{obj_id}/edit-with-images 的 edit 载荷
+    （冻结契约 §3）：文字 + 新图 + 顺序一次原子保存；未提供维度继承基准版本，
+    images=[] 清空配图。"""
+    base_version: int
+    title: str | None = None
+    body: str | None = None
+    images: list[ImageSlot] | None = None
+    applicability: dict | None = None
+    reason: str = ""
+
+
 class SplitRequest(BaseModel):
     base_version: int
     head_title: str

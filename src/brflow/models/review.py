@@ -19,7 +19,7 @@ class Finding(BaseModel):
     task_id: str
     kind: FindingKind
     severity: FindingSeverity
-    subject_type: str  # object | asset | flow | draft
+    subject_type: str  # object | asset | flow | draft | source（批次级聚合异常）
     subject_id: str
     subject_version: int | None = None
     # 主体引用资源的标签映射（P1 PR-2 持久化，F1 断链长期方案）：

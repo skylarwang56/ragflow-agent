@@ -150,6 +150,10 @@ def revise_flow(store: Store, engine: Engine, actor, flow_id: str, base_version:
                          step_object_id=e["step_object_id"],
                          step_version=e["step_version"], position=e["position"],
                          conditions=e.get("conditions", {})) for e in entries]
+    # OBS-M-017 剩余 P2（M 2026-11-05）：新版本快照与写入统一按 position 序
+    # （与 repo 读取口径、workbench 共用完整性校验一致）；关系文件条目的数组
+    # 序不再影响 content_hash。
+    steps.sort(key=lambda s: s.position)
     for s in steps:
         if store.get_object(s.step_object_id, s.step_version) is None:
             raise ReferenceValidationError(

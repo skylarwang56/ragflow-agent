@@ -9,6 +9,7 @@ import sys
 from ..bootstrap import open_store
 from ..config import load_settings
 from ..errors import BrflowError
+from ..adapters.qwen import configured_adapters
 
 
 def main() -> int:
@@ -16,6 +17,7 @@ def main() -> int:
     try:
         store, registry = open_store(settings)
         registry.actor(settings.web_actor)  # 受控操作者未配置 → 明确失败，不半启动
+        configured_adapters(settings)  # Qwen 模式配置不完整时在启动阶段明确报错
     except BrflowError as exc:
         print(f"工作台启动失败：{exc}", file=sys.stderr)
         return 1

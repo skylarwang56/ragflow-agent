@@ -19,15 +19,20 @@
   仅 pending_review/approved/exported 可编辑。
 """
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
+from pathlib import Path
+import re
 
 from ..audit.service import append_event
 from ..auth.service import ensure_visible, require_role
-from ..errors import (BrflowError, ReferenceValidationError, StateTransitionError,
-                      StateTransitionError)
-from ..hashing import canonical_hash, object_content_payload
+from ..errors import (ArtifactError, BrflowError, PermissionDeniedError,
+                      ReferenceValidationError, StateTransitionError)
+from ..hashing import canonical_hash, object_content_payload, sha256_hex
+from ..models.assets import Asset
 from ..models.enums import ObjectType, ReviewState, Role, TaskStatus
 from ..models.objects import ObjectVersion, SourceRef
 from ..models.relations import FlowStepRef
+from ..pipeline.ingest import document_asset_bindings, prepare_task_image_assets
 from ..storage import ids
 from .revision import _next_version
 
@@ -36,6 +41,82 @@ _EDITABLE_STATUSES = {TaskStatus.PENDING_REVIEW, TaskStatus.APPROVED,
                       TaskStatus.EXPORTED}
 _ALLOWED_STR = {s.value for s in _EDITABLE_STATUSES}
 _UNSET = object()
+
+# ---- 图文内嵌标记（冻结契约 §2a/§3，2026-11-10 第二次冻结增补）------------
+# 语法：body 中一行 trim 后恰为 {{img:<asset_id>}} 即该图插入位；其余行为
+# 普通段落。edit-with-images 另支持 {{img:#n}} 占位（n=upload_index，从 0 起）。
+# 标记仅是本项目确定性记号，随正文原样落库；有标记时 image_refs 以正文标记
+# 出现顺序为准（用户确认口径），image_refs 仍是权威登记清单不变。
+_IMAGE_MARKER_RE = re.compile(r"^\{\{img:([^{}\s]+)\}\}$")
+_UPLOAD_MARKER_RE = re.compile(r"(?m)^([ \t]*)\{\{img:#(\d+)\}\}([ \t]*)$")
+MARKED_BODY_REFS_ONLY_MSG = ("该对象正文含图文内嵌标记，"
+                             "请在编辑框中一并调整图文位置")
+
+
+def is_image_marker_line(line: str) -> str | None:
+    """独立行内嵌标记判定：是则返回引用的 asset_id，否则 None（普通段落）。
+
+    供保存侧解析与导出侧渲染共用，保证三处图文顺序同源。"""
+    m = _IMAGE_MARKER_RE.match(line.strip())
+    return m.group(1) if m else None
+
+
+def image_marker_ids(body: str) -> list[str]:
+    """按出现顺序返回独立行内嵌标记引用的 asset_id（不去重，供一图一位校验）。
+    非独立标记行一律视为普通段落，不改写、不拒绝。"""
+    out: list[str] = []
+    for line in body.splitlines():
+        aid = is_image_marker_line(line)
+        if aid:
+            out.append(aid)
+    return out
+
+
+def _require_unique_markers(obj_id: str, marker_ids: list[str]) -> None:
+    """一图一位：同一 asset_id 至多一个标记。"""
+    dupes = sorted({a for a in marker_ids if marker_ids.count(a) > 1})
+    if dupes:
+        raise ReferenceValidationError(
+            f"对象 {obj_id} 正文内嵌标记重复（同一图片至多一个标记）：{dupes}")
+
+
+def _normalize_refs_by_markers(obj_id: str, marker_ids: list[str],
+                               refs: list[str]) -> list[str]:
+    """单一事实源（§2a）：标记集合与配图清单不一致 → 400 指明差异；一致 →
+    以正文标记出现顺序为准规范化。存储不变量：有标记 ⇒ refs==标记顺序。"""
+    if set(marker_ids) != set(refs):
+        detail = []
+        body_only = sorted(set(marker_ids) - set(refs))
+        refs_only = sorted(set(refs) - set(marker_ids))
+        if body_only:
+            detail.append("正文标记有而提交配图清单无：" + repr(body_only))
+        if refs_only:
+            detail.append("提交配图清单有而正文标记无：" + repr(refs_only))
+        raise ReferenceValidationError(
+            f"对象 {obj_id} 图文内嵌标记与配图清单不一致（{'；'.join(detail)}）")
+    return list(dict.fromkeys(marker_ids))
+
+
+def _replace_upload_markers(body: str, by_index: dict[int, str],
+                            obj_id: str) -> str:
+    """§3 占位替换：独立行 {{img:#n}} → {{img:<实际 asset_id>}}（保留行首尾
+    空白，不改写其余内容）；n 越界或同一 #n 重复出现 → 400。必须先于任何
+    写盘/写库调用，保证任一失败整体不生效。"""
+    seen: set[int] = set()
+
+    def _repl(m: re.Match) -> str:
+        n = int(m.group(2))
+        if n not in by_index:
+            raise BrflowError(
+                f"对象 {obj_id} 占位标记 {{{{img:#{n}}}}} 超出本次上传范围"
+                f"（本次上传 {len(by_index)} 个文件，upload_index 从 0 起）")
+        if n in seen:
+            raise BrflowError(
+                f"对象 {obj_id} 占位标记重复引用同一上传项 #{n}（一图一位）")
+        seen.add(n)
+        return m.group(1) + "{{img:" + by_index[n] + "}}" + m.group(3)
+
+    return _UPLOAD_MARKER_RE.sub(_repl, body)
 
 
 class _CasMiss(Exception):
@@ -69,13 +150,199 @@ def _base_or_fail(store, obj_id: str, base_version: int) -> ObjectVersion:
     return base
 
 
-def _asset_hashes_or_fail(store, image_refs: list[str]) -> dict[str, str]:
-    asset_ids = sorted(set(image_refs))
-    hashes = store.asset_hash_map(asset_ids)
-    missing = set(asset_ids) - set(hashes)
+def _ensure_scope_baseline(scope_now: dict, pairs) -> None:
+    """OBS-M-019：每次事务尝试在写入前重验请求基准——被操作对象仍在当前 scope
+    且版本等于请求基准；基准失效即受控冲突，不把过期操作闭包强套到新 scope。"""
+    versions = scope_now.get("object_versions") or {}
+    for oid, ver in pairs:
+        current = versions.get(oid)
+        if current != ver:
+            raise StateTransitionError(
+                f"版本冲突：对象 {oid} 当前有效版本为 v{current}，提交基于 "
+                f"v{ver}（请求基准已失效，可能已被其他编辑更新，请刷新后重试）")
+
+
+def _flow_visible(store, actor, flow_id: str, ver: int) -> bool:
+    """操作者能否查看该流程对象；无法解析一律视为不可见（默认拒绝）。"""
+    obj = store.get_object(flow_id, ver)
+    if obj is None:
+        return False
+    try:
+        ensure_visible(actor, obj.access_labels, f"流程 {flow_id}")
+    except PermissionDeniedError:
+        return False
+    return True
+
+
+def _flow_index_refusal(store, actor, flow_id: str, stale_ver: int,
+                        true_ver) -> BrflowError:
+    """OBS-M-017 补充②⑤：存量索引不一致且无法确认当前构成（关系全缺/
+    部分缺失或与已保存内容哈希不符）时的拒绝。
+    无权查看流程的操作者获得通用错误，不回显流程 ID 与版本号。
+    该状态下对流程本身重提修订同样会被拒（有效版本构成无法确认），因此
+    指引必须落在人工处理上，不冒充可用的自修复路径。"""
+    if _flow_visible(store, actor, flow_id, stale_ver):
+        return BrflowError(
+            f"流程 {flow_id} 的任务索引不一致：关系索引指向 v{stale_ver}，"
+            f"有效版本为 v{true_ver}（旧版遗留），无法确认当前有效版本的构成，"
+            "已拒绝本次写入以避免内容回退；对该流程本身重新提交一次修订通常可"
+            "重建索引一致，但当前构成无法确认时该修订同样会被拒绝，"
+            "请直接转人工处理")
+    return BrflowError(
+        "任务存在旧版遗留的流程索引不一致，无法确认相关流程的当前构成，"
+        "已拒绝本次写入以避免内容回退；请转人工处理")
+
+
+def _base_relations_verified(store, flow_id: str, ver: int,
+                             rels: list[FlowStepRef]) -> bool:
+    """OBS-M-017 补充⑤（替换式收口，取代 R-5 空关系专用判据）：基准关系完整
+    性校验——调用方已读出的关系快照与该版本已保存的内容哈希比对（不重复
+    读取关系）。吻合（含哈希与空快照一致的"已确认记录为空"）→ True；
+    哈希缺失或不匹配（关系全缺、部分缺失或内容漂移，无法确认所读即所存）
+    → False，调用方拒绝写入。文本编辑、重排与受影响流程的级联共用本判据。
+
+    OBS-M-017 剩余 P2 存量兼容（M 2026-11-05）：position 序不吻合时，以持久
+    化插入序（flow_steps.id，即 runner 旧口径当时的 draft 数组序）确定性恢复
+    原始数组序，与**同一已保存哈希**再次核对——原哈希是唯一事实，不重算、
+    不改写历史绑定；两种已落库口径之一能复现原哈希，即证明所读构成就是所存
+    构成（不构成放宽：残缺行集在两种口径下都无法复现原哈希，仍拒绝）。"""
+    saved = store.get_object_hash(flow_id, ver)
+    if not saved:
+        return False
+    base = store.get_object(flow_id, ver)
+    if base is None:
+        return False
+    asset_hashes = store.asset_hash_map(base.image_refs)
+    recomputed = canonical_hash(object_content_payload(
+        base, asset_hashes,
+        relation_snapshot=[r.model_dump() for r in rels]))
+    if saved == recomputed:
+        return True
+    legacy_rows = store.get_flow_relations_in_insertion_order(flow_id, ver)
+    legacy = canonical_hash(object_content_payload(
+        base, asset_hashes,
+        relation_snapshot=[r.model_dump() for r in legacy_rows]))
+    return saved == legacy
+
+
+def _flow_relations_refusal(store, actor, flow_id: str, ver: int) -> BrflowError:
+    """OBS-M-017 补充②④⑤：流程基准版本的步骤关系与该版本已保存的内容哈希
+    缺失或不符（关系全缺/部分缺失/登记损坏——所读构成无法确认即所存），
+    修订/重排/级联重建会生成残缺构成的新当前版本——阻止写入并引导人工处理。
+    无权查看流程的操作者获得通用错误，不回显流程 ID 与版本号。"""
+    if _flow_visible(store, actor, flow_id, ver):
+        return BrflowError(
+            f"流程 {flow_id} v{ver} 的步骤关系与该版本已保存的内容哈希缺失"
+            "或不符，无法确认其当前构成（关系可能全缺或部分缺失），已拒绝"
+            "本次写入以避免把残缺构成的新版本设为当前版本；请转人工处理")
+    return BrflowError(
+        "该流程的步骤关系无法确认，已拒绝本次写入以避免生成无效的当前版本；"
+        "请转人工处理")
+
+
+def _merge_condition_refusal(store, actor, flow_id: str, flow_ver: int,
+                             target_conds: list[dict]) -> BrflowError:
+    """OBS-M-018 补充：合并条件冲突拒绝。条件属流程关系数据——无权查看流程
+    的操作者获得通用错误，不回显条件原文与流程 ID；有权限者保留完整详情。"""
+    if _flow_visible(store, actor, flow_id, flow_ver):
+        return BrflowError(
+            f"流程 {flow_id} 对被合并步骤的引用携带不同条件（{target_conds}），"
+            "合并为单一引用无法保真表达条件差异，已拒绝；"
+            "请先逐条修订该流程关系或转人工确认")
+    return BrflowError(
+        "被合并步骤在其关联流程中的引用条件存在冲突，合并为单一引用无法"
+        "保真表达条件差异，已拒绝；该流程详情对当前操作者不可见，请转人工确认")
+
+
+def _asset_hashes_or_fail(store, image_refs: list[str],
+                          extra: dict | None = None) -> dict[str, str]:
+    """引用资产哈希双查：登记行存在 + 哈希可取；同事务新登记的资产以 extra
+    提供（store 外部读不可见）。缺登记记录 → ReferenceValidationError（400）。"""
+    hashes = dict(store.asset_hash_map(sorted(set(image_refs))))
+    for k, v in (extra or {}).items():
+        hashes.setdefault(k, v)
+    missing = set(image_refs) - set(hashes)
     if missing:
         raise ReferenceValidationError(f"配图引用的资产缺少登记记录：{sorted(missing)}")
     return hashes
+
+
+def task_image_pool(store, task) -> set[str]:
+    """当前任务可引用的图片资产全集（冻结契约 §2"任务内已登记"的判定源）：
+    任务文档绑定资产 ∪ scope 对象当前版本引用 ∪ scope.task_assets 上传台账。
+
+    台账（scope["task_assets"]）由含新图保存维护（去重、与 scope 同事务），
+    保证"上传后从对象移除，仍可再次选回"的任务内可用性。文档绑定损坏按
+    ArtifactError 明确拒绝（默认拒绝纪律：无法可靠判定任务范围不放行）。
+    """
+    pool: set[str] = set()
+    for doc_id in task.document_ids:
+        d = store.get_document(doc_id)
+        if d is None:
+            continue
+        pool.update(document_asset_bindings(store, d).values())
+    scope = task.scope or {}
+    for oid, ver in (scope.get("object_versions") or {}).items():
+        obj = store.get_object(oid, ver)
+        if obj is not None:
+            pool.update(obj.image_refs)
+    ledger = scope.get("task_assets")
+    if isinstance(ledger, list):
+        pool.update(a for a in ledger if isinstance(a, str))
+    return pool
+
+
+def _validate_image_refs_against_task(store, actor, task, image_refs: list[str],
+                                      upload_ids: set[str]) -> None:
+    """PATCH/保存引用校验（冻结契约 §2）：仅接受任务内已登记且操作者可见资产。
+    upload_ids 是本次请求新上传（登记动作本身即任务范围授予），仅补可见性
+    （标签继承基准对象，基准可见即可见）；其余引用须在任务池内且逐项双查
+    （登记行存在 + can_see）。池外/未登记 → 400；不可见 → 403（默认拒绝）。"""
+    unknown = sorted({r for r in image_refs if r not in upload_ids}
+                     - task_image_pool(store, task))
+    if unknown:
+        raise ReferenceValidationError(f"配图引用超出当前任务资产范围：{unknown}")
+    for aid in sorted(set(image_refs)):
+        if aid in upload_ids:
+            continue
+        asset = store.get_asset(aid)
+        if asset is None:
+            raise ReferenceValidationError(f"配图引用的资产未登记：{aid}")
+        ensure_visible(actor, asset.access_labels, f"配图资产 {aid}")
+
+
+def _persist_asset_files(entries: list[dict]) -> list[tuple[str, Path]]:
+    """新图落盘（内容寻址幂等；同名不同内容拒绝）。返回本次新写文件清单，
+    供失败收敛清理。"""
+    written: list[tuple[str, Path]] = []
+    for e in entries:
+        if e["reuse"]:
+            continue
+        dst: Path = e["dst"]
+        asset: Asset = e["asset"]
+        if dst.exists():
+            if sha256_hex(dst.read_bytes()) != asset.sha256:
+                raise ArtifactError(
+                    f"资产目标路径已存在且内容不同，拒绝覆盖：{dst.name}")
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(e["data"])
+        written.append((asset.asset_id, dst))
+    return written
+
+
+def _cleanup_written_files(store, written: list[tuple[str, Path]]) -> None:
+    """失败收敛（冻结契约 §3"未关联成功的暂存文件收敛清理"）：仅删除本次
+    新写且当前无登记行引用的文件（best-effort；并发同内容保存已提交登记时
+    不删——内容寻址文件可能已被该登记引用）。"""
+    for asset_id, dst in written:
+        try:
+            if store.get_asset(asset_id) is None and dst.exists():
+                dst.unlink()
+        except OSError:
+            continue  # 清理失败不影响错误路径（残留文件内容寻址，可被复用覆盖）
+
+
 
 
 def _copy_sources(base: ObjectVersion) -> list[SourceRef]:
@@ -105,34 +372,96 @@ def _cas_commit(store, engine: Engine, task_id: str, apply_fn) -> dict:
         except _CasMiss as exc:
             last = exc
             continue
+        except IntegrityError as exc:
+            # OBS-M-019 补充：外层读取与事务写入之间另一编辑先提交时，陈旧闭包
+            # 计算出的版本号会撞上对方刚写入的版本唯一约束（此前 IntegrityError
+            # 直接冒泡成 500）。回滚后按签名识别并转换为受控版本冲突（409），
+            # 与 _ensure_scope_baseline 的拒绝语义一致。签名严格限定为
+            # object_versions(object_id, version)——其他唯一约束（如
+            # flow_steps 位置）属真实缺陷，原样抛出（OBS-M-019 补充②）。
+            if ("UNIQUE constraint failed: object_versions.object_id, "
+                    "object_versions.version") not in str(exc):
+                raise
+            raise StateTransitionError(
+                "版本冲突：另一编辑在本次提交前先生效，写入撞上版本唯一约束；"
+                "请刷新后基于最新版本重试") from exc
     raise BrflowError(
         f"结果范围已被并发修改（重试 3 次未命中：{last}），请刷新页面后重试")
 
 
-def _rewrite_scope_flows(store, conn, versions: dict, relations: dict, *,
+def _rewrite_scope_flows(store, conn, versions: dict, relations: dict, *, actor,
                          replace_map: dict | None = None,
-                         coalesce: dict | None = None) -> tuple[dict, dict]:
+                         coalesce: dict | None = None,
+                         created: set[tuple[str, int]] | None = None
+                         ) -> tuple[dict, dict]:
     """scope 内引用受影响 (对象,版本) 的流程全部升版并重写步骤引用（同 conn）。
 
     replace_map: {(old_obj, old_ver): [(new_obj, new_ver), ...]}——按序展开替换；
     coalesce: {"targets": set[(obj, ver)], "to": (obj, ver)}——多目标合并为一个
-    引用（保留首次出现位置与其条件，其余出现位置移除）。
+    引用（全部目标引用条件完全相等才合并并保留该条件；条件不同明确拒绝，
+    OBS-M-018）。
+    created: 本操作在调用前刚插入 (对象,版本) 集合——事务内未提交，store
+    外部读不可见，其构成由本次调用以已验证输入构造，跳过外部读校验。
+    级联写入前校验 scope 内每个流程的基准构成完整性（OBS-M-017 补充⑤）：
+    以"已读出的基准关系 + 该版本已保存内容哈希"比对（重建基准一律取任务
+    当前有效版本——旧版代码可能留下"有效版本索引领先于关系索引"的存量
+    任务，按关系索引复制会把已保存的标题/正文回退成旧内容）。无法确认
+    （版本行缺失、关系全缺/部分缺失、哈希缺失或不符）即拒绝本次写入——
+    残缺流程的真实引用未知，放行可能遗留指向旧版本的引用。构成已确认的
+    流程中仅受影响的被重建，且只更新受影响流程的索引；不受影响的不触碰。
     返回更新后的 (versions, relations)（新流程版本条目已写入）。
     """
     replace_map = replace_map or {}
     targets = (coalesce or {}).get("targets") or set()
     merged_ref = (coalesce or {}).get("to")
+
+    def _refs_of(entries: list[FlowStepRef]) -> list[tuple[str, int]]:
+        return [(e.step_object_id, e.step_version) for e in entries]
+
     for flow_id in list(relations.keys()):
         flow_ver = relations[flow_id]
-        rels = store.get_flow_relations(flow_id, flow_ver)
-
-        def _refs_of(entries: list[FlowStepRef]) -> list[tuple[str, int]]:
-            return [(e.step_object_id, e.step_version) for e in entries]
-
-        existing = _refs_of(rels)
-        affected = any(k in replace_map or k in targets for k in existing)
-        if not affected:
+        true_ver = versions.get(flow_id)
+        inconsistent = true_ver is not None and true_ver != flow_ver
+        # 重建基准 = 任务当前有效版本（索引不一致时以有效版本构成为基准）
+        base_ver = true_ver if inconsistent else flow_ver
+        if created and (flow_id, base_ver) in created:
+            # 本操作刚写入的版本（事务内未提交，store 外部读不可见）：其构成
+            # 由本次调用以已验证的基准关系构造（编辑守卫先于本调用校验基准），
+            # 不通过外部连接重复校验。
             continue
+        base_obj = store.get_object(flow_id, base_ver)
+        rels = (store.get_flow_relations(flow_id, base_ver)
+                if base_obj is not None else [])
+        # OBS-M-017 补充⑤：级联写入前，scope 内每个流程的基准构成都必须
+        # 可确认（已读出关系与该版本已保存哈希吻合，含已确认的空）——无法
+        # 确认（版本行缺失、关系全缺/部分缺失、哈希缺失或不符）即拒绝本次
+        # 写入：残缺流程的真实引用未知，放行可能遗留指向旧版本的引用
+        # （默认拒绝纪律在数据缺失路径同样适用）。
+        if base_obj is None or not _base_relations_verified(
+                store, flow_id, base_ver, rels):
+            if inconsistent:
+                raise _flow_index_refusal(store, actor, flow_id, flow_ver,
+                                          true_ver)
+            raise _flow_relations_refusal(store, actor, flow_id, base_ver)
+        affected = any(k in replace_map or k in targets
+                       for k in _refs_of(rels))
+        if not affected:
+            # 构成已确认且不受本操作影响：不重建、不更新其索引（级联只更新
+            # 受影响流程的索引；遗留索引不一致由其自身操作的基准校验处理）。
+            continue
+        if inconsistent:
+            # 基准构成已验证：关系索引收敛到有效版本后再重建
+            flow_ver = true_ver
+            relations[flow_id] = true_ver
+
+        if targets and merged_ref is not None:
+            # OBS-M-018：合并为单一引用前核验全部被合并引用的条件——携带不同
+            # 条件时无法保真表达，明确拒绝（不静默选择第一份、不拼接猜测）。
+            target_conds = [dict(r.conditions) for r in rels
+                            if (r.step_object_id, r.step_version) in targets]
+            if any(c != target_conds[0] for c in target_conds[1:]):
+                raise _merge_condition_refusal(store, actor, flow_id, flow_ver,
+                                               target_conds)
         new_entries: list[FlowStepRef] = []
         emitted = False
         changed = False
@@ -194,10 +523,23 @@ def _rewrite_scope_flows(store, conn, versions: dict, relations: dict, *,
 
 def apply_object_edit(store, engine: Engine, actor, task_id: str, obj_id: str,
                       base_version: int, *, title=_UNSET, body=_UNSET,
-                      image_refs=_UNSET, applicability=_UNSET, reason: str = "") -> ObjectVersion:
-    """检查编辑：未提供的维度继承基准版本；新版本即时成为任务当前有效结果。"""
+                      image_refs=_UNSET, applicability=_UNSET, reason: str = "",
+                      new_asset_entries: list[dict] | None = None,
+                      new_task_assets: list[str] | None = None) -> ObjectVersion:
+    """检查编辑：未提供的维度继承基准版本；新版本即时成为任务当前有效结果。
+
+    冻结契约 §2/§3 扩展（2026-11-10）：
+    - image_refs 显式提供时逐项校验"任务内已登记且操作者可见"（upload_ids 为
+      本次请求新上传，登记动作即任务范围授予，见 _validate_image_refs_against_task）；
+    - new_asset_entries（ingest.prepare_task_image_assets 产物）：文件先落盘、
+      资产行与对象版本同事务登记（insert_asset_in_conn），任一失败整体回滚并
+      收敛清理新写文件；new_task_assets 追加进 scope.task_assets 台账（去重，
+      与 scope 同事务），保证上传资产移除后仍可在任务内再次选回。
+    """
     require_role(actor, Role.REVIEWER, Role.ADMIN)
-    _require_editable_task(store, task_id)
+    task = _require_editable_task(store, task_id)
+    # scope 独立重读（不复用 _require_editable_task 快照）：保持"外层读取与
+    # 事务写入之间"的既有并发窗口语义与可观测读取序列不变（回归测试编码此序）。
     scope = dict(store.get_task(task_id).scope or {})
     current = _scope_version(scope, obj_id)
     if current != base_version:
@@ -206,6 +548,23 @@ def apply_object_edit(store, engine: Engine, actor, task_id: str, obj_id: str,
             f"v{base_version}（可能已在其他操作中更新，请刷新后重试）")
     base = _base_or_fail(store, obj_id, base_version)
     ensure_visible(actor, base.access_labels, f"对象 {obj_id} v{base_version}")
+    entries = list(new_asset_entries or [])
+    upload_ids = {e["asset"].asset_id for e in entries}
+    refs_provided = image_refs is not _UNSET
+    if refs_provided:
+        _validate_image_refs_against_task(store, actor, task,
+                                          list(image_refs), upload_ids)
+    # §2a 图文内嵌标记：有标记时以正文标记出现顺序为准（用户确认口径）；
+    # body 无标记 = 旧格式，行为不变。校验先于任何写盘/写库（整体不生效）。
+    if body is not _UNSET:
+        marker_ids = image_marker_ids(body)
+        if marker_ids:
+            _require_unique_markers(obj_id, marker_ids)
+            image_refs = _normalize_refs_by_markers(
+                obj_id, marker_ids,
+                list(image_refs) if refs_provided else list(base.image_refs))
+    elif refs_provided and image_marker_ids(base.body):
+        raise ReferenceValidationError(MARKED_BODY_REFS_ONLY_MSG)
     new_version_num = _next_version(store, obj_id)
     version = ObjectVersion(
         object_id=obj_id, version=new_version_num, otype=base.otype,
@@ -219,18 +578,33 @@ def apply_object_edit(store, engine: Engine, actor, task_id: str, obj_id: str,
         review_state=ReviewState.PENDING_REVIEW,
         revision_of={"object_id": obj_id, "version": base_version},
         created_in_task=base.created_in_task)
-    asset_hashes = _asset_hashes_or_fail(store, version.image_refs)
+    extra_hashes = {e["asset"].asset_id: e["asset"].sha256 for e in entries}
+    asset_hashes = _asset_hashes_or_fail(store, version.image_refs, extra_hashes)
     copied_steps: list[FlowStepRef] = []
     if base.otype == ObjectType.PROCESS:
+        # 先读基准关系原始行（flow_version=基准版本，与已保存哈希的快照同构），
+        # 校验与打戳共用这一次读取，不重复查询。
+        base_rels = store.get_flow_relations(obj_id, base_version)
+        # OBS-M-017 补充⑤⑥（统一基准关系校验，取代空关系专用判据）：基准
+        # 关系原始行与该版本已保存哈希比对——吻合（含已确认的空）才放行；
+        # 哈希缺失或不匹配（全缺/部分缺失/内容漂移）拒绝写入，不把残缺构成
+        # 拷贝成带新哈希的新当前版本。校验必经（补充⑥，评审 R-7 P1）：不以
+        # 关系索引在册为前提——索引缺失的存量流程同样必经校验，防止绕开
+        # 关系索引绕过完整性校验；构成完整时放行，apply 顺带自愈索引。
+        if not _base_relations_verified(store, obj_id, base_version,
+                                        base_rels):
+            raise _flow_relations_refusal(store, actor, obj_id,
+                                          base_version)
         # 流程内容修订复制全部步骤关系到新版本（同 edit_draft R2 口径：只改
-        # 标题/正文不丢步骤关系）。
+        # 标题/正文不丢步骤关系）；复制时才改写 flow_version 戳。
         copied_steps = [FlowStepRef(flow_object_id=obj_id,
                                     flow_version=new_version_num,
                                     step_object_id=r.step_object_id,
                                     step_version=r.step_version,
                                     position=r.position,
                                     conditions=dict(r.conditions))
-                        for r in store.get_flow_relations(obj_id, base_version)]
+                        for r in base_rels]
+
         content_hash = canonical_hash(object_content_payload(
             version, asset_hashes, relation_snapshot=[
                 s.model_dump() for s in copied_steps]))
@@ -239,6 +613,9 @@ def apply_object_edit(store, engine: Engine, actor, task_id: str, obj_id: str,
             object_content_payload(version, asset_hashes))
 
     def apply(conn, scope_now: dict) -> dict:
+        _ensure_scope_baseline(scope_now, [(obj_id, base_version)])
+        for e in entries:
+            store.insert_asset_in_conn(conn, e["asset"])  # 同事务登记新图（幂等）
         store.insert_object_in_conn(conn, version, content_hash)
         if copied_steps:
             store.replace_flow_relations_in_conn(conn, obj_id, new_version_num,
@@ -246,22 +623,141 @@ def apply_object_edit(store, engine: Engine, actor, task_id: str, obj_id: str,
         versions = dict(scope_now.get("object_versions") or {})
         relations = dict(scope_now.get("relations") or {})
         versions[obj_id] = new_version_num
+        if base.otype == ObjectType.PROCESS:
+            # OBS-M-017：流程内容编辑同步关系版本索引，保证后续级联（拆分/合并/
+            # 步骤编辑的引用重写）从当前对应版本重建，不按旧版本复活旧标题/旧正文
+            relations[obj_id] = new_version_num
         versions, relations = _rewrite_scope_flows(
-            store, conn, versions, relations,
-            replace_map={(obj_id, base_version): [(obj_id, new_version_num)]})
+            store, conn, versions, relations, actor=actor,
+            replace_map={(obj_id, base_version): [(obj_id, new_version_num)]},
+            created={(obj_id, new_version_num)})
         new_scope = dict(scope_now)
         new_scope["object_versions"] = versions
         new_scope["relations"] = relations
+        if new_task_assets:
+            ledger = [a for a in (scope_now.get("task_assets") or [])
+                      if isinstance(a, str)]
+            new_scope["task_assets"] = sorted(set(ledger) | set(new_task_assets))
         append_event(conn, actor=actor.user_id, action="workbench_edit_applied",
                      entity_type="object", entity_id=obj_id,
                      entity_version=new_version_num, content_hash=content_hash,
                      task_id=task_id,
                      details={"base_version": base_version, "reason": reason,
-                              "channel": "workbench", "approval_required": False})
+                              "channel": "workbench", "approval_required": False,
+                              **({"uploaded_assets": sorted(upload_ids)}
+                                 if upload_ids else {})})
         return new_scope
 
-    _cas_commit(store, engine, task_id, apply)
+    written: list[tuple[str, Path]] = []
+    if entries:
+        try:
+            written = _persist_asset_files(entries)
+        except BaseException:
+            _cleanup_written_files(store, written)
+            raise
+    try:
+        _cas_commit(store, engine, task_id, apply)
+    except BaseException:
+        # 事务已回滚（资产行/对象版本/台账均未生效）；收敛清理本次新写文件
+        _cleanup_written_files(store, written)
+        raise
     return version
+
+
+def apply_object_edit_with_images(store, engine: Engine, actor, task_id: str,
+                                  obj_id: str, base_version: int, *,
+                                  title=None, body=None, images=None,
+                                  applicability=None, reason: str = "",
+                                  uploads: list[tuple[str, bytes]] = ()) -> ObjectVersion:
+    """工作台一次性保存：文字 + 新上传图片 + 顺序（冻结契约 §3，2026-11-10）。
+
+    images: 槽位列表 [{"asset_id": str} | {"upload_index": int}, ...]，顺序即
+    保存后的 image_refs 顺序；None → 配图继承基准版本；[] → 清空。
+    uploads: [(client_filename, bytes)]，顺序即 upload_index（从 0 起）；未被
+    任何槽位引用的文件不落盘、不登记（内存内丢弃）。
+
+    原子性：全部校验通过（角色→任务→版本 CAS→对象可见→魔数/大小→槽位形状→
+    引用范围与权限）之后才写文件、写库；任一失败整体不生效——对象版本、scope
+    台账、资产行与文件均保持保存前状态。资产行与对象版本、流程级联、scope
+    替换在同一事务提交。title/body/applicability 以 None 表示未提供（继承基准）。
+    """
+    require_role(actor, Role.REVIEWER, Role.ADMIN)
+    _require_editable_task(store, task_id)
+    # scope 独立重读（同 apply_object_edit 口径）：任务状态与 scope 以最新
+    # 存量判定，不复用状态门槛检查的快照。
+    scope = dict(store.get_task(task_id).scope or {})
+    current = _scope_version(scope, obj_id)
+    if current != base_version:
+        raise StateTransitionError(
+            f"版本冲突：对象 {obj_id} 当前有效版本为 v{current}，提交基于 "
+            f"v{base_version}（可能已在其他操作中更新，请刷新后重试）")
+    base = _base_or_fail(store, obj_id, base_version)
+    ensure_visible(actor, base.access_labels, f"对象 {obj_id} v{base_version}")
+    entries = (prepare_task_image_assets(store, store.settings, uploads,
+                                         access_labels=list(base.access_labels),
+                                         task_id=task_id)
+               if uploads else [])
+    upload_ids = [e["asset"].asset_id for e in entries]
+    # §3 占位标记：独立行 {{img:#n}} 替换为实际新 asset_id（越界/重复 → 400，
+    # 先于任何写盘/写库，整体不生效）；替换必须发生在 kwargs 装配之前。
+    # 替换后的 body 交由 apply_object_edit 走 §2a 标记规范化——body 标记顺序
+    # 为准（用户确认口径），images 用于解析上传项与校验引用。
+    by_index = dict(enumerate(upload_ids))
+    if images is not None and body is not None:
+        body = _replace_upload_markers(body, by_index, obj_id)
+    kwargs: dict = {}
+    if title is not None:
+        kwargs["title"] = title
+    if body is not None:
+        kwargs["body"] = body
+    if applicability is not None:
+        kwargs["applicability"] = applicability
+    if images is not None:
+        refs = []
+        used_indexes: set[int] = set()
+        for pos, slot in enumerate(images):
+            if not isinstance(slot, dict):
+                raise BrflowError(f"images 第 {pos} 项必须是对象（asset_id 或 upload_index）")
+            has_asset = slot.get("asset_id") is not None
+            has_index = slot.get("upload_index") is not None
+            if has_asset == has_index:
+                raise BrflowError(
+                    f"images 第 {pos} 项必须且只能包含 asset_id 或 upload_index 之一")
+            if has_asset:
+                aid = slot["asset_id"]
+                if not isinstance(aid, str) or not aid:
+                    raise BrflowError(f"images 第 {pos} 项 asset_id 不合法")
+                refs.append(aid)
+            else:
+                idx = slot["upload_index"]
+                if (not isinstance(idx, int) or isinstance(idx, bool) or idx < 0):
+                    raise BrflowError(
+                        f"images 第 {pos} 项 upload_index 不合法：{idx!r}")
+                if idx not in by_index:
+                    raise BrflowError(
+                        f"images 第 {pos} 项 upload_index={idx} 越界"
+                        f"（本次上传 {len(upload_ids)} 个文件，索引从 0 起）")
+                refs.append(by_index[idx])
+                used_indexes.add(idx)
+        kwargs["image_refs"] = refs
+        # 未被槽位引用的文件：已按请求整体校验（魔数/大小/合计），但不登记不落盘
+        # （冻结契约 §3"未关联成功的暂存文件"收敛——内存内丢弃）
+        entries = [e for i, e in enumerate(entries) if i in used_indexes]
+        upload_ids = [aid for i, aid in enumerate(upload_ids) if i in used_indexes]
+    # asset_id 槽位逐项可见（上传槽位标签继承基准对象，基准可见已核验；
+    # 复用登记的 kind/标签一致性由 prepare 校验）
+    if "image_refs" in kwargs:
+        for aid in sorted({r for r in kwargs["image_refs"]
+                           if r not in set(upload_ids)}):
+            asset = store.get_asset(aid)
+            if asset is None:
+                raise ReferenceValidationError(f"配图引用的资产未登记：{aid}")
+            ensure_visible(actor, asset.access_labels, f"配图资产 {aid}")
+    return apply_object_edit(
+        store, engine, actor, task_id, obj_id, base_version, reason=reason,
+        new_asset_entries=entries,
+        new_task_assets=sorted(set(upload_ids)) if upload_ids else None,
+        **kwargs)
 
 
 def split_object(store, engine: Engine, actor, task_id: str, obj_id: str,
@@ -310,6 +806,7 @@ def split_object(store, engine: Engine, actor, task_id: str, obj_id: str,
     tail, tail_hash = _make(tail_id, tail_title, body_tail, tail_refs, tail_hashes)
 
     def apply(conn, scope_now: dict) -> dict:
+        _ensure_scope_baseline(scope_now, [(obj_id, base_version)])
         store.insert_object_in_conn(conn, head, head_hash)
         store.insert_object_in_conn(conn, tail, tail_hash)
         versions = dict(scope_now.get("object_versions") or {})
@@ -318,9 +815,10 @@ def split_object(store, engine: Engine, actor, task_id: str, obj_id: str,
         versions[head.object_id] = 1
         versions[tail.object_id] = 1
         versions, relations = _rewrite_scope_flows(
-            store, conn, versions, relations,
+            store, conn, versions, relations, actor=actor,
             replace_map={(obj_id, base_version): [(head.object_id, 1),
-                                                  (tail.object_id, 1)]})
+                                                  (tail.object_id, 1)]},
+            created={(head.object_id, 1), (tail.object_id, 1)})
         new_scope = dict(scope_now)
         new_scope["object_versions"] = versions
         new_scope["relations"] = relations
@@ -361,6 +859,13 @@ def merge_objects(store, engine: Engine, actor, task_id: str,
         raise BrflowError("流程对象不支持合并（流程关系请使用步骤重排/内容修订）")
     ensure_visible(actor, base_a.access_labels, f"对象 {a_id} v{a_ver}")
     ensure_visible(actor, base_b.access_labels, f"对象 {b_id} v{b_ver}")
+    if set(base_a.access_labels) != set(base_b.access_labels):
+        # OBS-M-014：ANY 标签语义下，取任一方标签都会以一方可见范围暴露另一方
+        # 内容——先明确拒绝，不取并集冒充"双方均可见"
+        raise BrflowError(
+            f"合并对象的权限标签集合不一致（{sorted(base_a.access_labels)} vs "
+            f"{sorted(base_b.access_labels)}）：合并会以其中一方的可见范围暴露"
+            "另一方内容，已明确拒绝；不同标签对象请分别修订或转人工确认")
 
     applicability = dict(base_a.applicability)
     applicability_conflict = base_a.applicability != base_b.applicability
@@ -396,6 +901,7 @@ def merge_objects(store, engine: Engine, actor, task_id: str,
         merged, _asset_hashes_or_fail(store, merged.image_refs)))
 
     def apply(conn, scope_now: dict) -> dict:
+        _ensure_scope_baseline(scope_now, [(a_id, a_ver), (b_id, b_ver)])
         store.insert_object_in_conn(conn, merged, merged_hash)
         versions = dict(scope_now.get("object_versions") or {})
         relations = dict(scope_now.get("relations") or {})
@@ -403,9 +909,10 @@ def merge_objects(store, engine: Engine, actor, task_id: str,
         versions.pop(b_id, None)
         versions[merged.object_id] = 1
         versions, relations = _rewrite_scope_flows(
-            store, conn, versions, relations,
+            store, conn, versions, relations, actor=actor,
             coalesce={"targets": {(a_id, a_ver), (b_id, b_ver)},
-                      "to": (merged.object_id, 1)})
+                      "to": (merged.object_id, 1)},
+            created={(merged.object_id, 1)})
         new_scope = dict(scope_now)
         new_scope["object_versions"] = versions
         new_scope["relations"] = relations
@@ -446,11 +953,23 @@ def reorder_flow_steps(store, engine: Engine, actor, task_id: str, flow_id: str,
                 "流程含同一步骤的重复条件化引用，整体重排无法表达条件差异；"
                 "请逐条修订该流程关系")
         by_obj[r.step_object_id] = r
+    # OBS-M-017 补充⑤：统一基准关系校验（rels 已读出，不重复读取）——吻合
+    # （含已确认的空）才放行；哈希缺失或不匹配（全缺/部分缺失）拒绝重排，
+    # 不把残缺构成重写成带新哈希的新当前版本。
+    if not _base_relations_verified(store, flow_id, base_version, rels):
+        raise _flow_relations_refusal(store, actor, flow_id, base_version)
+
     requested = list(step_object_ids)
     if (sorted(requested) != sorted(by_obj)
             or len(set(requested)) != len(requested)):
         raise BrflowError(
             "重排列表与流程当前步骤集合不一致（只能重排现有步骤，不能增删）")
+    # OBS-M-013：写入任何新版本前，逐 (步骤, 版本) 校验存在性与当前 actor 可见性
+    # （可见流程可能引用受限步骤；复用既有资源可见性检查，默认拒绝）
+    for sid in requested:
+        sver = by_obj[sid].step_version
+        step_base = _base_or_fail(store, sid, sver)
+        ensure_visible(actor, step_base.access_labels, f"步骤 {sid} v{sver}")
     new_flow_ver = _next_version(store, flow_id)
     steps = [FlowStepRef(flow_object_id=flow_id, flow_version=new_flow_ver,
                          step_object_id=obj,
@@ -471,6 +990,7 @@ def reorder_flow_steps(store, engine: Engine, actor, task_id: str, flow_id: str,
         relation_snapshot=[s.model_dump() for s in steps]))
 
     def apply(conn, scope_now: dict) -> dict:
+        _ensure_scope_baseline(scope_now, [(flow_id, base_version)])
         store.insert_object_in_conn(conn, new_flow, content_hash)
         store.replace_flow_relations_in_conn(conn, flow_id, new_flow_ver, steps)
         versions = dict(scope_now.get("object_versions") or {})

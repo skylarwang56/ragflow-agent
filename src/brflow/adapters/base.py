@@ -88,12 +88,15 @@ def timed(func, **kw):
     （缺省由 record_call 默认 1），保持"异常路径记录含 error 与耗时"。
     """
     t0 = time.perf_counter()
+    def metadata():
+        method = getattr(kw.get("adapter"), "call_metadata", None)
+        return {**kw, **(method() if method else {}),
+                "duration_ms": int((time.perf_counter() - t0) * 1000)}
     try:
         result = func()
-        return result, record_call(**{**kw, "duration_ms": int((time.perf_counter() - t0) * 1000)})
+        return result, record_call(**metadata())
     except Exception as exc:
-        record_call(**{**kw, "duration_ms": int((time.perf_counter() - t0) * 1000),
-                       "status": "error", "error": str(exc)})
+        record_call(**{**metadata(), "status": "error", "error": str(exc)})
         raise
 
 

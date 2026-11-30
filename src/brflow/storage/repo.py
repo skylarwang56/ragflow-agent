@@ -7,7 +7,7 @@
 from sqlalchemy import bindparam, text
 from sqlalchemy.engine import Engine
 
-from ..errors import StateTransitionError
+from ..errors import ArtifactError, StateTransitionError
 from ..models.assets import Asset, VisionUnderstanding
 from ..models.documents import ImportedDocument
 from ..models.objects import ObjectVersion
@@ -157,6 +157,22 @@ class Store:
             ).order_by(flow_steps.c.position)).mappings().all()
         return [self._to_flow_step(r) for r in rows]
 
+    def get_flow_relations_in_insertion_order(self, flow_id: str,
+                                              flow_version: int) -> list[FlowStepRef]:
+        """按持久化插入序（flow_steps.id 自增）读取关系行。
+
+        OBS-M-017 剩余 P2 存量兼容（M 2026-11-05）：runner 旧口径按 draft 数组
+        序计算 content_hash，插入序即当时的数组序，可从持久化数据确定性恢复。
+        本读取仅用于与已保存哈希的原样核对（workbench 共用完整性校验的回退
+        判据），不是常规读取口径；常规读取一律 get_flow_relations（position 序）。
+        """
+        with self.engine.connect() as conn:
+            rows = conn.execute(flow_steps.select().where(
+                flow_steps.c.flow_object_id == flow_id,
+                flow_steps.c.flow_version == flow_version
+            ).order_by(flow_steps.c.id)).mappings().all()
+        return [self._to_flow_step(r) for r in rows]
+
     def flows_referencing(self, step_object_id: str, step_version: int) -> list[FlowStepRef]:
         with self.engine.connect() as conn:
             rows = conn.execute(flow_steps.select().where(
@@ -172,6 +188,26 @@ class Store:
                 id=a.asset_id, kind=a.kind, rel_path=a.rel_path, sha256=a.sha256,
                 byte_size=a.byte_size, origin=a.origin.value, source_ref=a.source_ref,
                 access_labels=a.access_labels, created_at=utc_now_iso()))
+
+    def insert_asset_in_conn(self, conn, a: Asset) -> bool:
+        """事务内资产登记（工作台新图保存的原子性前提：资产行与对象版本同事务）。
+
+        同 ID 已存在：内容哈希一致 → 幂等跳过（返回 False，登记归属既有行）；
+        哈希不一致 → ArtifactError（内容寻址被破坏，拒绝写入）。否则插入（True）。
+        并发同内容上传在写事务串行化下由本幂等检查收敛，不产生重复行。
+        """
+        row = conn.execute(assets.select().where(
+            assets.c.id == a.asset_id)).mappings().first()
+        if row is not None:
+            if row["sha256"] != a.sha256:
+                raise ArtifactError(f"资产 ID 冲突且内容不一致：{a.asset_id}")
+            return False
+        conn.execute(assets.insert().values(
+            id=a.asset_id, kind=a.kind, rel_path=a.rel_path, sha256=a.sha256,
+            byte_size=a.byte_size, origin=a.origin.value, source_ref=a.source_ref,
+            access_labels=a.access_labels, created_at=utc_now_iso()))
+        return True
+
 
     def get_asset(self, asset_id: str) -> Asset | None:
         from ..models.enums import AssetOrigin

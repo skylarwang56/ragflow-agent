@@ -57,6 +57,9 @@ def participant_labels(store, finding) -> list | None:
     - draft 配对：持久化 ``subject_labels`` 优先（畸形 → None，不回退
       stage_results——写入方异常时宁可拒绝，不做猜测性解析）；
       历史行（NULL，迁移 0003 前落库）→ stage_results 回退；
+    - source（批次级聚合异常，OBS-M-006）：主体=任务文档来源内容，标签以
+      写入方落库时持久化的逐项 ``subject_labels`` 为准（每项=一个参与来源块
+      的独立标签集合）；缺失/畸形 → None；
     - asset / object / flow：资源行 access_labels（缺失版本取最新版本）；
       资源不存在 → None；
     - 未知主体类型 → None。
@@ -65,6 +68,18 @@ def participant_labels(store, finding) -> list | None:
         if finding.subject_labels is not None:
             return finding.subject_labels if _labels_ok(finding.subject_labels) else None
         return _draft_pair_labels_from_stage_results(store, finding)
+    if finding.subject_type == "source":
+        # 受控解析（OBS-M-006，复审修正）：每项 = 一个参与来源块的独立标签
+        # 集合，调用方对每项分别 ensure_visible（全部可见才放行）——与
+        # "各参与资源均须可见"同口径；空集/畸形/缺失 → None（默认拒绝/占位），
+        # 不用整文档并集替代。不读现场、不猜测。
+        mapping = finding.subject_labels
+        if (isinstance(mapping, list) and mapping
+                and all(isinstance(item, list) and item
+                        and all(isinstance(x, str) and x for x in item)
+                        for item in mapping)):
+            return [list(item) for item in mapping]
+        return None
     if finding.subject_type == "asset":
         asset = store.get_asset(finding.subject_id)
         return [list(asset.access_labels)] if asset is not None else None

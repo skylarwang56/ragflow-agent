@@ -26,12 +26,13 @@ def run_checks(task_id, parsed: dict,
                 evidence={"ocr_text": u.ocr_text, "vision_description": u.description,
                           "source_locator": u.source_locator, "context_ref": u.context_ref,
                           "rule": "视觉描述与 OCR/上下文冲突，转人工确认"}))
-        if u.context_ref.get("section_id") is None:
+        if u.context_ref.get("section_id") is None or u.context_ref.get("uncertainties"):
             findings.append(Finding(
                 finding_id=ids.new_finding_id(), task_id=task_id,
                 kind=FindingKind.MISSING_CONTEXT, severity=FindingSeverity.BLOCKING,
                 subject_type="asset", subject_id=u.asset_id,
-                evidence={"rule": "无上下文图片，用途不确定，转人工确认"}))
+                evidence={"rule": "图片上下文缺失或模型标记不确定，转人工确认",
+                          "uncertainties": u.context_ref.get("uncertainties", [])}))
             needs_context.add(u.asset_id)
     for i in range(len(drafts)):
         for j in range(i + 1, len(drafts)):

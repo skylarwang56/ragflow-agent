@@ -55,7 +55,7 @@ def _block_socket(monkeypatch):
 def settings(tmp_path, monkeypatch):
     root = tmp_path / "data"
     monkeypatch.setenv("BRFLOW_DATA_ROOT", str(root))
-    for var in ("BRFLOW_DB_URL", "BRFLOW_ASSETS_DIR", "BRFLOW_EXPORTS_DIR", "BRFLOW_LOG_DIR", "BRFLOW_IDENTITIES_FILE"):
+    for var in ("BRFLOW_DB_URL", "BRFLOW_ASSETS_DIR", "BRFLOW_EXPORTS_DIR", "BRFLOW_LOG_DIR", "BRFLOW_IDENTITIES_FILE", "BRFLOW_ALLOW_REAL_LOCAL_TEST", "BRFLOW_MODEL_MODE", "BRFLOW_QWEN_API_KEY"):
         monkeypatch.delenv(var, raising=False)
     from brflow.config import load_settings
 

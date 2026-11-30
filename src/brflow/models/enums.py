@@ -37,6 +37,7 @@ class FindingKind(str, Enum):
     VERSION_CONFLICT = "version_conflict"
     MISSING_CONTEXT = "missing_context"
     MISSING_STEP = "missing_step"
+    BATCH_ANOMALY = "batch_anomaly"  # 长文批次聚合结构异常（映射见 runner，M 接线）
 
 
 class FindingSeverity(str, Enum):

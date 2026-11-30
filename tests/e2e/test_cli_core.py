@@ -106,9 +106,16 @@ def test_full_chain_happy_path(tmp_path):
 
 # ---- 计划用例：publish 为 P2+ 预留 ----
 
-def test_publish_is_reserved(tmp_path):
-    r = run_cli(["publish"], cwd=tmp_path)
-    assert r.returncode == 2 and "P2+" in (r.stdout + r.stderr)
+def test_publish_thin_entry_rejects_unknown_task_without_network(tmp_path):
+    """publish 已接通薄入口（M 接线项）：无库/未知任务均在受控路径失败（exit 1），
+    不发生任何网络写入。占位行为（returncode 2, "P2+"）自 2026-10-30 起废止。"""
+    r = run_cli(["publish", "plan", "--task", "task_missing_e2e", "--as-user", "bob",
+                 "--base-url", "https://ragflow.example.invalid",
+                 "--dataset", "demo-dataset-0000"], cwd=tmp_path)
+    assert r.returncode == 1
+    combined = r.stdout + r.stderr
+    # 空数据根 → open_store 预检拦截；有库但任务不存在 → 组装层拦截。均为零网络。
+    assert ("任务不存在" in combined) or ("数据库不存在" in combined)
 
 
 # ---- 计划用例：draft edit 生成 v2 + flow revise 生成流程 v2，任务回待审核 ----

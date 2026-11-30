@@ -93,6 +93,62 @@ def _step_title(text: str) -> str:
     return text[:24].strip()
 
 
+# 多级数字编号前缀（如 1.1、2.1.1）；单级"1. "属步骤序号，不参与主题边界判定
+_NUM_PREFIX_RE = re.compile(r"^\s*(\d{1,2}(?:\.\d{1,2})+)(?:\s|：|:|、|（|\(|$)")
+
+
+def _number_prefix(text: str) -> tuple[int, ...] | None:
+    match = _NUM_PREFIX_RE.match(text)
+    if match is None:
+        return None
+    try:
+        return tuple(int(part) for part in match.group(1).split("."))
+    except ValueError:
+        return None
+
+
+def _boundary_warnings(sections: list[dict], steps: list[dict]) -> list[dict]:
+    """未用标题样式的疑似主题边界（确定性规则建议，非语义理解、非自动拆分）。
+
+    章节标题带多级编号时，检查其下步骤行的编号：层级不深于章节标题（兄弟级）
+    或编号前缀与章节脱节 → 提示"疑似独立业务主题被并入"。只产可见警告供检查
+    界面人工确认/拆分；不改划分结果，不宣称自动识别任意业务主题。
+    """
+    by_section: dict[str, list[dict]] = {}
+    for st in steps:
+        by_section.setdefault(st["section_id"], []).append(st)
+    warnings: list[dict] = []
+    for sec in sections:
+        base = _number_prefix(sec["heading"])
+        if base is None:
+            continue
+        for st in by_section.get(sec["id"], []):
+            comps = _number_prefix(st["title"])
+            if comps is None:
+                continue
+            if len(comps) <= len(base):
+                rule, message = "possible_unstyled_theme", (
+                    f"编号层级不深于所属章节“{sec['heading']}”，"
+                    "疑似未使用标题样式的独立业务主题被并入本章节")
+            elif comps[:len(base)] != base:
+                # 完整前缀比较（独立复核缺口2）：如章节 2.1 下出现 2.2.1——
+                # 深于章节但 (2,2)≠(2,1)，同级其他分支疑似被并入；
+                # 旧规则只比第一段数字（comps[0]==base[0]）会漏报
+                rule, message = "numbering_mismatch", (
+                    f"编号前缀“{'.'.join(str(c) for c in comps)}”与所属章节"
+                    f"“{sec['heading']}”的编号前缀不一致，"
+                    "疑似其他主题的内容被并入本章节")
+            else:
+                continue
+            warnings.append({
+                "section_id": sec["id"], "step_key": st["key"],
+                "paragraph_index": st["para_idx"],
+                "heading_path": list(st["heading_path"]),
+                "title": st["title"], "rule": rule, "message": message,
+                "needs_manual_split": True})
+    return warnings
+
+
 def parse_docx(source: Path) -> tuple[dict, dict[str, bytes]]:
     """解析 DOCX → (P0 同构载荷, {asset_ref: 图片字节})。
 
@@ -179,22 +235,24 @@ def parse_docx(source: Path) -> tuple[dict, dict[str, bytes]]:
                 "source_locator": {"type": "docx_paragraph", "paragraph_index": para_index,
                                    "heading_path": list(current_section["heading_path"])},
                 "access_labels": ["general"]})
-            current_section["images"].append(ref)
         if not text and not image_refs:
             continue
-        if _STEP_RE.match(text):
+        # 图片结构归属：归入当前内容目标（新步骤/进行中步骤/章节），且只归属一次。
+        # 修复（交付A）：①步骤标题行后的正文段与步骤后独立图片段的图片归入该步骤
+        # （旧实现只挂章节/流程层，丢失步骤归属）；②普通章节图片只追加一次（旧实现
+        # media 预挂 + 正文路径再追加，同 ref 重复出现导致导出重复展示）。
+        if text and _STEP_RE.match(text):
             current_step = {
-                "key": f"S{len(steps) + 1}", "title": _step_title(text), "body": text + "\n",
+                "key": f"S{len(steps) + 1}", "title": _step_title(text), "body": "",
                 "images": [], "section_id": _ensure_implicit_section()["id"],
                 "para_idx": para_index,
                 "heading_path": list(current_section["heading_path"])}
-            current_step["images"].extend(image_refs)
             steps.append(current_step)
-            continue
         target = current_step if current_step is not None else _ensure_implicit_section()
         body_key = "body" if current_step is not None else "text"
-        target[body_key] += text + "\n"
-        target["images"].extend(image_refs) if current_step is None else None
+        if text:
+            target[body_key] += text + "\n"
+        target["images"].extend(image_refs)
 
     # ---- proposed_objects：确定性结构划分（规则建议，非模型语义理解）----
     proposed: list[dict] = []
@@ -257,6 +315,9 @@ def parse_docx(source: Path) -> tuple[dict, dict[str, bytes]]:
     }
     if skipped:
         payload["skipped_media"] = skipped
+    boundary_warnings = _boundary_warnings(sections, steps)
+    if boundary_warnings:
+        payload["boundary_warnings"] = boundary_warnings
     assert not used_step_keys - {st["key"] for st in steps}  # 防御：key 生成即登记
     return payload, blobs
 
